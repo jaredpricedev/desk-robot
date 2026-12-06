@@ -41,6 +41,24 @@ class MessageTests(unittest.TestCase):
             eye_tricks.message("cartwheel")
 
 
+class ReactionTests(unittest.TestCase):
+    def test_every_emotion_has_its_reactions_and_they_are_real(self):
+        from brain.faces import EMOTIONS
+        self.assertEqual(sorted(eye_tricks.REACTIONS), sorted(EMOTIONS))
+        for emotion, options in eye_tricks.REACTIONS.items():
+            for name, arg in options:
+                msg = eye_tricks.message(name, arg)   # raises for a trick that doesn't exist
+                self.assertEqual(msg.get("arg", ""), arg, (emotion, name))   # nothing cleaned away
+
+    def test_reaction_picks_one_of_the_emotions(self):
+        import random
+        rng = random.Random(1)
+        picks = {(m["name"], m.get("arg", "")) for m in (eye_tricks.reaction("love", rng) for _ in range(40))}
+        self.assertEqual(picks, set(eye_tricks.REACTIONS["love"]))
+        self.assertIsNone(eye_tricks.reaction("neutral"))
+        self.assertIsNone(eye_tricks.reaction("no such emotion"))
+
+
 class StageTagTests(unittest.TestCase):
     def test_tags_become_cues_and_are_never_spoken(self):
         spoken, cues = parse_stage_directions("[happy] [icon:bulb] Idea! Use magnet. [trick:count 5] Go.")

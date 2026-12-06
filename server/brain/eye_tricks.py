@@ -11,6 +11,7 @@ A reply can ask for one inline, as a stage direction (brain/stage_directions.py)
 
 from __future__ import annotations
 
+import random
 import re
 
 # Keep in step with kTricks (firmware/src/eye_tricks.cpp) and TRICKS (web/face.js).
@@ -93,6 +94,34 @@ def parse_tag(cmd: str, val: str) -> dict | None:
     if "arg" in msg:
         payload["arg"] = msg["arg"]
     return payload
+
+
+# His reactions: as he starts to answer, now and then his eyes do one of their emotion's tricks (main.py,
+# _working_eyes; config.REACTION_CHANCE and REACTION_GAP_S say how often). Edit freely: (trick, its argument) pairs,
+# as many per emotion as you like. An emotion with none (neutral) just shows its face.
+REACTIONS: dict[str, list[tuple[str, str]]] = {
+    "neutral": [],
+    "happy": [("icon", "sun"), ("bounce", "")],
+    "sad": [("melt", ""), ("icon", "drop")],
+    "angry": [("icon", "bolt"), ("spell", "GRR")],
+    "surprised": [("spell", "!?"), ("glitch", "")],
+    "sleepy": [("icon", "moon"), ("spell", "ZZZ")],
+    "thinking": [("icon", "gear"), ("scan", "")],
+    "curious": [("pupils", "target"), ("peek", "")],
+    "skeptical": [("spell", "HMM"), ("stack", "")],
+    "excited": [("icon", "star"), ("orbit", "")],
+    "love": [("pupils", "heart"), ("icon", "heart")],
+    "confused": [("roll", ""), ("spell", "??")],
+}
+
+
+def reaction(emotion: str, rng: random.Random | None = None) -> dict | None:
+    """One of the emotion's reactions, picked at random, as a robot `trick` message; None if it has none."""
+    options = REACTIONS.get(emotion) or []
+    if not options:
+        return None
+    name, arg = (rng or random).choice(options)
+    return message(name, arg)
 
 
 PROMPT = """Your face is only two eyes on a small screen, and they can do things real eyes can't. Now and then, \

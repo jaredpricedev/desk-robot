@@ -17,6 +17,9 @@ Software and firmware 0.5.0:
   `[spell:YES]`), the visor while he looks at a picture, a spinner when an
   answer is slow, a timer's length when it starts and TIME'S UP when it
   ends, and a small one by himself now and then when nothing's going on.
+- Reactions: every emotion has two eye tricks (`REACTIONS` in
+  `server/brain/eye_tricks.py`), and about one reply in three his eyes do
+  one as he starts talking.
 - The dashboard has an Eye tricks card, the firmware a `trick` serial
   command, and http://localhost:8767/web/tricks.html shows every trick.
 - Rocky's face is just eyes now: no mouth. They stretch a little with his

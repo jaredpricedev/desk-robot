@@ -39,6 +39,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import secrets
 import sys
@@ -1366,6 +1367,8 @@ class SpokenReply:
         self.loop = loop
         self.tl = timeline
         self.started = False             # his voice has started (or there will be none)
+        self.emotion = "neutral"         # the reply's emotion, once the model has said it
+        self.tagged = False              # the reply asks for an eye trick itself ([icon:bulb]...)
         self.leveler = mouth.Leveler()  # one per reply: steady loudness across its sentences
         self.sentences: queue.Queue[str | None] = queue.Queue()
         self.audio: queue.Queue[bytes | None] = queue.Queue()
@@ -1426,6 +1429,7 @@ class SpokenReply:
         # Called from the brain thread as soon as the reply's emotion is known.
         if self.cancel.is_set():
             return
+        self.emotion = name
         self.tl.mark("face")
         asyncio.run_coroutine_threadsafe(send_to_robot({"type": "emotion", "name": name}), self.loop)
 
@@ -1437,6 +1441,8 @@ class SpokenReply:
                 if self.cancel.is_set():
                     break
                 spoken_sentence, cues = parse_stage_directions(sentence)
+                if any("trick" in c.payload for c in cues):
+                    self.tagged = True
                 if cues:
                     target_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
                     est_dur = max(0.3, len(spoken_sentence.split()) * 0.35)
@@ -1786,18 +1792,41 @@ async def converse(question: str, ended_at: float | None = None, heard_at: float
 
 async def _working_eyes(reply: "SpokenReply", looking: bool) -> None:
     """His eyes while he works on a reply: a visor scanning across while he looks at a picture, or, if the answer
-    is slow to come, a spinner made of his two eyes. Both end (they morph back) as his voice starts."""
+    is slow to come, a spinner made of his two eyes. Both end (they morph back) as his voice starts. If neither
+    showed, now and then his eyes react as he starts talking, with a trick for his emotion."""
+    if not config.EYE_TRICKS:
+        return
+    shown = False
     if not looking:
         for _ in range(int(config.TRICK_THINKING_AFTER_S / 0.05)):
             if reply.started:
-                return
+                break
             await asyncio.sleep(0.05)
-    if reply.started or not config.EYE_TRICKS:
-        return
-    await send_to_robot(eye_tricks.message("scan" if looking else "loading", ms=-1))
+    if not reply.started:
+        shown = await send_to_robot(eye_tricks.message("scan" if looking else "loading", ms=-1))
     while not reply.started:
         await asyncio.sleep(0.05)
-    await send_to_robot(eye_tricks.message("stop"))
+    if shown:
+        await send_to_robot(eye_tricks.message("stop"))
+    elif reply.spoken and not reply.cancel.is_set():
+        await _react(reply.emotion, reply.tagged)
+
+
+_last_reaction = -1e9   # time.monotonic() of his last reaction
+
+
+async def _react(emotion: str, tagged: bool = False) -> bool:
+    """Now and then (REACTION_CHANCE, at most every REACTION_GAP_S) a trick for his emotion: eye_tricks.REACTIONS.
+    Not when the reply asks for a trick of its own."""
+    global _last_reaction
+    now = time.monotonic()
+    if tagged or now - _last_reaction < config.REACTION_GAP_S or random.random() >= config.REACTION_CHANCE:
+        return False
+    msg = eye_tricks.reaction(emotion)
+    if msg is None:
+        return False
+    _last_reaction = now
+    return await send_to_robot(msg)
 
 
 async def play_trick(name: str, arg=None, ms: int = 0) -> bool:

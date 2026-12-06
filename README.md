@@ -596,6 +596,13 @@ He uses them himself:
 - While he looks at a picture his eyes become the visor. If an answer is
   slow, they become the spinner after 1.4 seconds. Both end when he starts
   talking.
+- As he starts talking, now and then (about 1 reply in 3, at most every 20
+  seconds) his eyes react with one of two tricks for his emotion: a sun or a
+  bounce when he's happy, melting or a teardrop when sad, a bolt or GRR when
+  angry, !? or a glitch when surprised, HMM when skeptical, heart pupils
+  for love, a barrel roll or ?? when confused, and so on. They're listed in
+  `REACTIONS` in `server/brain/eye_tricks.py`: change them or add more. How
+  often is `REACTION_CHANCE` and `REACTION_GAP_S` in `config.py`.
 - Starting a timer shows its length ("5:00"); when it ends he spells TIME'S UP.
 - When nothing's going on he does a small one by himself every minute or
   two (swap, orbit, peek, roll...).
