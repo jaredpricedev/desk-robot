@@ -34,7 +34,22 @@
     lastHeard: "",
     lastSaid: "",
     completedRecent: 0,
+    pan: 0,
+    tilt: 0,
   };
+
+  function renderPose() {
+    const poseEl = document.getElementById("pose-readout");
+    if (poseEl) {
+      poseEl.textContent = `Head Pose · Pan: ${Math.round(state.pan)}° · Tilt: ${Math.round(state.tilt)}° · Emotion: ${face.emotion}`;
+    }
+    const stage = document.getElementById("dash-face-stage");
+    if (stage) {
+      const rx = Math.max(-25, Math.min(25, state.tilt * 0.45));
+      const ry = Math.max(-35, Math.min(35, state.pan * 0.45));
+      stage.style.transform = `perspective(520px) rotateX(${rx}deg) rotateY(${ry}deg)`;
+    }
+  }
 
   let ws = null;
   let reconnectTimer = null;
@@ -135,12 +150,20 @@
 
     if (type === "choreography") {
       face.applyChoreography(payload);
+      if (typeof payload.pan === "number") state.pan = payload.pan;
+      if (typeof payload.tilt === "number") state.tilt = payload.tilt;
       if (typeof payload.asleep === "boolean" && (!msg.room_id || msg.room_id === roomId)) {
         document.body.classList.toggle("room-asleep", payload.asleep);
       }
+      renderPose();
+    } else if (type === "mouth") {
+      const lvl = typeof payload.level === "number" ? payload.level : -1;
+      face.setTalking(lvl >= 0, Math.min(1, Math.max(0, lvl * 3.5)));
     } else if (type === "reflex") {
       face.applyChoreography({ emo: payload.emo || "thinking", tilt: payload.tilt || 10, asleep: false });
+      if (typeof payload.tilt === "number") state.tilt = payload.tilt;
       document.body.classList.remove("room-asleep");
+      renderPose();
     } else if (type === "abort_audio") {
       face.setTalking(false, 0);
       if (window.speechSynthesis) window.speechSynthesis.cancel();
@@ -348,7 +371,7 @@
       modeLink.href = `?mode=${next}&room=${encodeURIComponent(roomId)}`;
     }
 
-    // 12-expression test bar
+    // 12-expression test bar (also triggers real body.py head gestures when connected!)
     const emoRow = document.getElementById("emo-buttons");
     if (emoRow) {
       window.COMPANION_EMOTIONS.forEach((emo) => {
@@ -358,8 +381,17 @@
         b.addEventListener("click", () => {
           face.setAsleep(false);
           face.setEmotion(emo);
+          sendEnvelope("gesture_action", { name: emo });
+          renderPose();
         });
         emoRow.appendChild(b);
+      });
+    }
+
+    const danceBtn = document.getElementById("dance-btn");
+    if (danceBtn) {
+      danceBtn.addEventListener("click", () => {
+        sendEnvelope("dance_action", {});
       });
     }
 

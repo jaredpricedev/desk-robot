@@ -60,10 +60,14 @@
 
     <div class="dash-grid">
       <section class="card">
-        <h2>Companion Face</h2>
-        <div class="face-stage">
+        <div class="row" style="justify-content:space-between;">
+          <h2>Companion Face (Virtual Robot)</h2>
+          <button id="dance-btn" type="button" class="mini primary">Dance!</button>
+        </div>
+        <div id="dash-face-stage" class="face-stage" style="transition: transform 0.14s ease-out;">
           <canvas id="dash-face" class="dash-face-canvas" width="320" height="200"></canvas>
         </div>
+        <div id="pose-readout" class="muted" style="text-align:center;">Head Pose · Pan: 0° · Tilt: 0° · Emotion: neutral</div>
         <div id="emo-buttons" class="emo-row"></div>
       </section>
 

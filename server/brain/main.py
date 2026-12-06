@@ -143,13 +143,13 @@ VOICE_TUNABLE = {           # speaker tuning the console may change live (mouth.
 async def send_to_robot(payload: dict) -> bool:
     global current_emotion
     kind = payload.get("type")
+    room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+    web_sent = 0
     if kind == "emotion":
         current_emotion = payload.get("name", current_emotion)
         if body is not None:
             body.feel(current_emotion)
-        # Mirror live expressions to connected web clients (magic_mirror / dashboard).
-        room = hub_registry.active_room or config.DEFAULT_ROOM_ID
-        await hub_registry.broadcast(
+        web_sent = await hub_registry.broadcast(
             make_envelope("choreography", room, {"emo": current_emotion}),
             device_types={"magic_mirror", "dashboard"},
         )
@@ -157,11 +157,22 @@ async def send_to_robot(payload: dict) -> bool:
     # language), for the dashboard: its sliders show this. Asleep, the robot centers the head itself.
     if kind in ("pan", "tilt") and isinstance(payload.get("deg"), (int, float)):
         eyes.tracking_info[kind] = payload["deg"]
-    elif kind == "asleep" and payload.get("on"):
-        eyes.tracking_info.update(pan=0.0, tilt=0.0)
+        web_sent = await hub_registry.broadcast(
+            make_envelope("choreography", room, {kind: float(payload["deg"])}),
+            device_types={"magic_mirror", "dashboard"},
+        )
+    elif kind == "asleep":
+        asleep_on = bool(payload.get("on"))
+        if asleep_on:
+            eyes.tracking_info.update(pan=0.0, tilt=0.0)
+        web_sent = await hub_registry.broadcast(
+            make_envelope("choreography", room, {"asleep": asleep_on, **({"pan": 0.0, "tilt": 0.0} if asleep_on else {})}),
+            device_types={"magic_mirror", "dashboard"},
+        )
     if robot_socket is None:
-        print("(no robot connected — command not sent)")
-        return False
+        if not web_sent:
+            print("(no robot connected — command not sent)")
+        return web_sent > 0
     await robot_socket.send(json.dumps(payload))
     return True
 
@@ -468,6 +479,23 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                 await _broadcast_hub_state()
                 continue
 
+            if ev_type == "gesture_action":
+                name = str(ev_payload.get("name") or "neutral").lower()
+                if name in config.EMOTIONS:
+                    awake_until = max(awake_until, time.time() + config.AWAKE_SECONDS)
+                    await wake_up()
+                    await send_to_robot({"type": "emotion", "name": name})
+                    if body is not None:
+                        body.test(name)
+                continue
+
+            if ev_type == "dance_action":
+                awake_until = max(awake_until, time.time() + config.AWAKE_SECONDS)
+                await wake_up()
+                await send_to_robot({"type": "emotion", "name": "happy"})
+                start_dance(str(ev_payload.get("name")) if isinstance(ev_payload.get("name"), str) else None)
+                continue
+
             if ev_type == "vision_event":
                 v_event = str(ev_payload.get("event") or "").lower().strip()
                 frame_b64 = ev_payload.get("frame_b64")
@@ -738,9 +766,9 @@ dancer: Dancer | None = None  # created in main()
 
 def start_dance(name: str | None = None) -> str | None:
     """One of his four routines, at random (or by name); it starts once his line is said. The routine's name, or
-    None with no robot to dance."""
+    None with no body connected to dance."""
     global awake_until
-    if dancer is None or robot_socket is None:
+    if dancer is None or (robot_socket is None and not hub_registry.all_clients()):
         return None
     picked = dancer.start(name)
     awake_until = max(awake_until, time.time() + dance_length(picked) + config.AWAKE_SECONDS)   # no dozing mid-dance
@@ -1593,12 +1621,18 @@ class SpokenReply:
 
     @staticmethod
     async def _send_mouth(level: float) -> None:
-        if robot_socket is None:
-            return
-        try:
-            await robot_socket.send(json.dumps({"type": "mouth", "level": round(level, 3)}))
-        except Exception:
-            pass   # the robot dropped off; speech carries on
+        rounded = round(level, 3)
+        if robot_socket is not None:
+            try:
+                await robot_socket.send(json.dumps({"type": "mouth", "level": rounded}))
+            except Exception:
+                pass   # the robot dropped off; speech carries on
+        if hub_registry.all_clients():
+            room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+            await hub_registry.broadcast(
+                make_envelope("mouth", room, {"level": rounded}),
+                device_types={"magic_mirror", "dashboard"},
+            )
 
 
 # ── Seeing ───────────────────────────────────────────────────────────────────
@@ -2273,7 +2307,8 @@ async def main() -> None:
     dancer = Dancer(send_to_robot, tracker)
     dancer.ready = lambda: not thinking and not speaking_now()
     dancer.before = _before_dancing
-    body.allowed = lambda: (robot_socket is not None and time.time() < awake_until and not tracker.enabled
+    body.allowed = lambda: ((robot_socket is not None or bool(hub_registry.all_clients()))
+                            and time.time() < awake_until and not tracker.enabled
                             and current_emotion != "sleepy" and not dancer.dancing
                             and not watcher.active)   # watching: his eyes stay on it
     eyes.has_annotator = True
