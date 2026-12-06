@@ -409,3 +409,20 @@ input[type="text"], input[type="password"] {
 .auth-banner.visible {
   display: flex;
 }
+
+/* Sound is off until someone taps the page (a browser rule; a kiosk can be started to allow it). */
+.sound-prompt {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  background: transparent;
+  border: 1px solid #555555;
+  border-radius: 999px;
+  color: #bbbbbb;
+  font: inherit;
+  font-size: 0.9rem;
+  padding: 6px 16px;
+  cursor: pointer;
+  z-index: 10;
+}

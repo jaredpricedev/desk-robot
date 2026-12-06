@@ -61,6 +61,124 @@
   let ws = null;
   let reconnectTimer = null;
 
+  // ── His voice on this screen (the mirror): 16 kHz PCM frames from the brain, played with WebAudio ──
+  // speak_begin, then binary frames (one 0x01 byte, then 16-bit little-endian samples), then speak_end; we answer
+  // speak_done once the last of it has played. abort_audio (he was interrupted) stops it at once.
+  const voice = {
+    ctx: null,
+    analyser: null,
+    next: 0,
+    sources: [],
+    rate: 16000,
+    playing: false,
+    ending: false,
+
+    context() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        this.ctx = new AC();
+        this.analyser = this.ctx.createAnalyser();
+        this.analyser.fftSize = 512;
+        this.analyser.connect(this.ctx.destination);
+      }
+      if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+      return this.ctx;
+    },
+
+    begin(rate) {
+      this.stop();
+      this.rate = rate || 16000;
+      this.playing = true;
+      this.ending = false;
+      const c = this.context();
+      if (c) this.next = c.currentTime + 0.15;
+      soundPrompt();
+    },
+
+    push(buf) {
+      const c = this.context();
+      if (!c || !this.playing) return;
+      const n = (buf.byteLength - 1) >> 1;
+      if (n <= 0) return;
+      const view = new DataView(buf, 1);
+      const samples = new Float32Array(n);
+      for (let i = 0; i < n; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+      const ab = c.createBuffer(1, n, this.rate);
+      ab.copyToChannel(samples, 0);
+      const src = c.createBufferSource();
+      src.buffer = ab;
+      src.connect(this.analyser);
+      const at = Math.max(this.next, c.currentTime + 0.05);
+      src.start(at);
+      this.next = at + ab.duration;
+      this.sources.push(src);
+      src.onended = () => {
+        this.sources = this.sources.filter((x) => x !== src);
+        if (this.ending && !this.sources.length) this.finish();
+      };
+    },
+
+    end() {
+      this.ending = true;
+      if (!this.sources.length) this.finish();
+    },
+
+    finish() {
+      if (!this.playing) return;
+      this.playing = false;
+      this.ending = false;
+      face.setTalking(false, 0);
+      sendEnvelope("speak_done", {});
+    },
+
+    stop() {
+      this.sources.forEach((src) => {
+        try { src.stop(); } catch (_) { /* already stopped */ }
+      });
+      this.sources = [];
+      this.playing = false;
+      this.ending = false;
+      face.setTalking(false, 0);
+    },
+  };
+
+  // His eyes move with his voice: the loudness of what's playing, the way the robot's face does.
+  const levelBuf = new Float32Array(512);
+  (function followVoice() {
+    if (voice.playing && voice.analyser) {
+      voice.analyser.getFloatTimeDomainData(levelBuf);
+      let sum = 0;
+      for (let i = 0; i < levelBuf.length; i++) sum += levelBuf[i] * levelBuf[i];
+      const rms = Math.sqrt(sum / levelBuf.length);
+      face.setTalking(rms > 0.004, Math.min(1, rms * 3.5));
+    }
+    requestAnimationFrame(followVoice);
+  })();
+
+  // A browser won't play sound until someone has touched the page (a kiosk can be started to allow it: see the
+  // README). Until then, a small note on the mirror; any tap turns sound on.
+  function soundPrompt() {
+    const c = voice.context();
+    let note = document.getElementById("sound-prompt");
+    const blocked = c && c.state !== "running";
+    if (!blocked) {
+      if (note) note.remove();
+      return;
+    }
+    if (!note) {
+      note = document.createElement("button");
+      note.id = "sound-prompt";
+      note.className = "sound-prompt";
+      note.textContent = "Tap to let Rocky talk here";
+      document.body.appendChild(note);
+    }
+  }
+  document.addEventListener("pointerdown", () => {
+    const c = voice.context();
+    if (c) c.resume().then(soundPrompt).catch(() => {});
+  });
+
   function envelope(type, payload) {
     return JSON.stringify({
       type,
@@ -108,7 +226,9 @@
     ws.addEventListener("open", () => {
       setStatus(true, `Connected · room=${roomId}`);
       const deviceType = mode === "mirror" ? "magic_mirror" : "dashboard";
+      // The mirror talks; a dashboard only with ?speaker=1 (otherwise the robot answers for it).
       const caps = mode === "mirror" ? ["display", "speaker"] : ["display", "touch", "mic"];
+      if (mode !== "mirror" && params.get("speaker") === "1") caps.push("speaker");
       sendEnvelope("register", {
         token,
         device_type: deviceType,
@@ -116,8 +236,13 @@
       });
     });
 
+    ws.binaryType = "arraybuffer";
     ws.addEventListener("message", (ev) => {
-      if (typeof ev.data !== "string") return;
+      if (typeof ev.data !== "string") {
+        const head = new Uint8Array(ev.data, 0, 1)[0];
+        if (head === 0x01) voice.push(ev.data);
+        return;
+      }
       let msg;
       try {
         msg = JSON.parse(ev.data);
@@ -164,6 +289,7 @@
       }
       renderPose();
     } else if (type === "mouth") {
+      if (voice.playing) return;   // this screen is talking: its eyes follow its own voice
       const lvl = typeof payload.level === "number" ? payload.level : -1;
       face.setTalking(lvl >= 0, Math.min(1, Math.max(0, lvl * 3.5)));
     } else if (type === "reflex") {
@@ -171,7 +297,12 @@
       if (typeof payload.tilt === "number") state.tilt = payload.tilt;
       document.body.classList.remove("room-asleep");
       renderPose();
+    } else if (type === "speak_begin") {
+      voice.begin(payload.rate);
+    } else if (type === "speak_end") {
+      voice.end();
     } else if (type === "abort_audio") {
+      voice.stop();
       face.setTalking(false, 0);
       if (window.speechSynthesis) window.speechSynthesis.cancel();
     } else if (type === "wake_grant") {
@@ -505,6 +636,8 @@
       }
     }
   }
+
+  window.companion = { face, voice, state };   // for the browser console
 
   bindDashboardControls();
   renderState();

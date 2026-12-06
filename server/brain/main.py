@@ -144,6 +144,7 @@ heard: asyncio.Queue[tuple[str, float, float, float]] = asyncio.Queue()
 speech_started = asyncio.Event()  # the human began a new turn (set by the ears)
 awake_until = 0.0  # while time.time() < this, he's awake: no wake word needed
 robot_speak_done = asyncio.Event()  # robot finished playing the last reply
+web_speak_done = asyncio.Event()    # a screen (the mirror) finished playing the last reply
 eyes = Eyes()
 head_moves: asyncio.Queue[tuple[float | None, float | None, bool]] = asyncio.Queue()
 tracker: Tracker | None = None
@@ -633,6 +634,9 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
 
             if ev_type == "state":
                 continue  # heartbeat every 5 s; not worth the console space
+            if ev_type == "speak_done" and (hub_registry.get_by_ws(websocket) or client).device_type != "desk_robot":
+                web_speak_done.set()   # the mirror played its reply
+                continue
             if ev_type == "speak_done":
                 robot_speak_done.set()
                 dry, rssi, nxt = (event.get(k) for k in ("dry_ms", "rssi", "next_ms"))
@@ -1316,6 +1320,25 @@ _turn_source: tuple[str, str] | None = None
 _BODY_WORDS = {"desk_robot": "the desk robot", "magic_mirror": "the mirror", "dashboard": "the dashboard"}
 
 
+def speaker_screen():
+    """The screen that should say this reply, or None for the robot (or this computer).
+
+    A question typed or heard at a screen with a speaker (the mirror) is answered there. Otherwise, in the active
+    room: the robot if it's there, else a screen with a speaker there. (Timers, reminders and unprompted lines go
+    to the active room, which follows you around the house.)"""
+    if _turn_source is not None:
+        room, device = _turn_source
+        for c in hub_registry.room_clients(room):
+            if c.device_type == device and c.device_type != "desk_robot" and c.has_capability("speaker"):
+                return c
+    else:
+        room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+    here = hub_registry.room_clients(room)
+    if any(c.device_type == "desk_robot" for c in here):
+        return None
+    return next((c for c in here if c.device_type != "desk_robot" and c.has_capability("speaker")), None)
+
+
 def _room_words(room_id: str) -> str:
     return room_id.replace("_", " ").replace("-", " ").strip() or "house"
 
@@ -1981,7 +2004,10 @@ class SpokenReply:
             body.speaking(current_emotion)   # the reply's emotion is on his face by now
         playback_token = barge_in_controller.register_playback(self.abort_playback, room_id=hub_registry.active_room)
         try:
-            if robot_socket is not None and speaker_out == "robot":
+            screen = speaker_screen()
+            if screen is not None:
+                await self._play_screen(first, screen)
+            elif robot_socket is not None and speaker_out == "robot":
                 await self._play_robot(first)
             else:
                 await self._play_mac(first)
@@ -2009,6 +2035,7 @@ class SpokenReply:
         """Stop active playback immediately on barge-in (flushes queues & unblocks waits)."""
         self._abort()
         robot_speak_done.set()
+        web_speak_done.set()
 
     async def _play_robot(self, first: bytes) -> None:
         """Stream PCM to the robot (docs/protocol.md) and wait until it has played or is aborted."""
@@ -2048,6 +2075,52 @@ class SpokenReply:
             await asyncio.wait_for(robot_speak_done.wait(), timeout=total / 32000 + 5)
         except asyncio.TimeoutError:
             print("(robot never said it finished speaking)")
+
+    async def _play_screen(self, first: bytes, screen) -> None:
+        """Stream the reply to a screen with a speaker (the mirror: web/app.js plays it with WebAudio), the same
+        16 kHz PCM frames and pacing as the robot, and wait until it says it has played it or is cut off."""
+        web_speak_done.clear()
+        ws = screen.websocket
+        room = screen.room_id
+        await screen.send_json(make_envelope("speak_begin", room, {"rate": SpeechTrack.RATE // 2}))
+        self.tl.mark("speaking")
+        self.track.play_from(0, time.time() + self.ROBOT_START_LAG, 0)
+        buf = bytearray()
+        total = 0
+        started = time.monotonic()
+        chunk: bytes | None = first
+        try:
+            while chunk is not None and not self.cancel.is_set():
+                if chunk != self.BREAK:
+                    buf += chunk
+                while len(buf) >= FRAME_BYTES:
+                    if self.cancel.is_set():
+                        return
+                    ahead = total / SpeechTrack.RATE - (time.monotonic() - started)
+                    if ahead > ROBOT_AUDIO_AHEAD_S:
+                        await asyncio.sleep(min(0.05, ahead - ROBOT_AUDIO_AHEAD_S))
+                        continue
+                    await ws.send(b"\x01" + bytes(buf[:FRAME_BYTES]))
+                    del buf[:FRAME_BYTES]
+                    total += FRAME_BYTES
+                    self.track.gave(total)
+                chunk = await self._next()
+            if self.cancel.is_set():
+                return
+            if buf:
+                await ws.send(b"\x01" + bytes(buf))
+                total += len(buf)
+                self.track.gave(total)
+            await screen.send_json(make_envelope("speak_end", room, {}))
+            try:
+                await asyncio.wait_for(web_speak_done.wait(), timeout=total / SpeechTrack.RATE + 5)
+            except asyncio.TimeoutError:
+                print(f"({screen.device_type} in the {room} never said it finished speaking)")
+        except websockets.ConnectionClosed:
+            print(f"({screen.device_type} in the {room} went away mid-reply)")
+        finally:
+            if self.cancel.is_set():
+                await screen.send_json(make_envelope("abort_audio", room, {}))
 
     async def _play_mac(self, first: bytes) -> None:
         """No robot, or the voice set to the computer: play each sentence on the Mac as soon as it's complete."""
