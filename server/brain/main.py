@@ -50,7 +50,7 @@ import websockets
 
 from hub import HubRegistry, PresenceManager, WakeArbitrator, extract_token, make_envelope, parse_message
 from memory import MemoryStore, Mood, events_in_words
-from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, build_tool_actions
+from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, WeatherClient, build_tool_actions
 from vision import GuestModeManager, IdentityRecognizer, ProactiveTriggerEngine, ShowAndTellPipeline
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
@@ -81,7 +81,8 @@ barge_in_controller = BargeInController(hub_registry)
 ha_client = HomeAssistantClient(url=config.HA_URL, token=config.HA_TOKEN)
 task_tracker = TaskTracker(config.COMPANION_DB_PATH)
 timer_manager = TimerManager(active_room_provider=lambda: hub_registry.active_room)
-fast_path_router = FastPathRouter(ha_client, timer_manager, task_tracker)
+weather_client = WeatherClient()
+fast_path_router = FastPathRouter(ha_client, timer_manager, task_tracker, weather=weather_client)
 presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
 memory_store = MemoryStore(config.COMPANION_DB_PATH)
 mood = Mood(*memory_store.load_mood_state())   # his mood: things nudge it, it settles back (memory/mood.py)
@@ -1053,8 +1054,14 @@ ABILITIES = {
     "watch_for": _sync(watch_ability),
     # the computer abilities (computer.py) are plain functions: no event loop, nothing sent to the robot
     **{name: (lambda fn: lambda args: (fn(args), None))(fn) for name, fn in computer.ACTIONS.items()},
-    # Phase 2 smart-home, timers, and shared task tools (same tools used by Fast Path)
-    **build_tool_actions(ha_client, timer_manager, task_tracker, room_provider=lambda: hub_registry.active_room or config.DEFAULT_ROOM_ID),
+    # Phase 2 smart-home, timers, weather, time, and shared task tools (same tools used by Fast Path)
+    **build_tool_actions(
+        ha_client,
+        timer_manager,
+        task_tracker,
+        weather=weather_client,
+        room_provider=lambda: hub_registry.active_room or config.DEFAULT_ROOM_ID,
+    ),
 }
 
 
@@ -1091,6 +1098,11 @@ async def _play_fast_path_trick(fp) -> None:
         await play_trick("icon", "check")
     elif intent == "task_complete":
         await play_trick("icon", "star")
+    elif intent == "weather":
+        icon = str((getattr(fp, "data", None) or {}).get("icon") or "sun")
+        await play_trick("icon", icon)
+    elif intent == "time_now":
+        await play_trick("clock")
 
 
 def _build_brain_context() -> str:
@@ -1143,7 +1155,7 @@ async def _handle_text_command(cmd_text: str, room_id: str) -> None:
         return
     if guest_modes.active_mode:
         guest_modes.record_turn()
-    await converse(cmd_text)
+    await converse(cmd_text, interruptible=False)
     await _broadcast_hub_state()
 
 
@@ -1195,6 +1207,8 @@ def apply_settings(s: dict) -> None:
     config.CAMERA_ROTATE = r["camera_rotate"]
     config.BODY_LANGUAGE = r["body_language"]
     v = s["vision"]
+    h = s.get("home") or {}
+    weather_client.configure(lat=h.get("lat"), lon=h.get("lon"), unit=h.get("unit"))
     config.VISION_EVERY_QUESTION = v["every_question"]
     config.SNAPSHOT_SIZE = "" if v["snapshot"] == "off" else v["snapshot"]
     config.PERCEPTION = v["perception"]

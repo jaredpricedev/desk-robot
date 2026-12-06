@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from collections.abc import Callable
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 from .home_assistant import HomeAssistantClient
 from .tasks import TaskTracker
 from .timers import TimerManager, format_duration
+from .weather import WeatherClient
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -81,6 +83,27 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get live current weather, temperature, high/low, and rain chance for your local area or any named city.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "Optional city name (omit for local area)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_time_date",
+            "description": "Get the current local time, day of week, and date.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
 
 
@@ -89,6 +112,7 @@ def build_tool_actions(
     timers: TimerManager,
     tasks: TaskTracker,
     *,
+    weather: WeatherClient | None = None,
     room_provider: Callable[[], str] | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], tuple]]:
     """Build RobotBrain-compatible action functions returning `(result_text, None)`."""
@@ -162,9 +186,24 @@ def build_tool_actions(
             return ("No open tasks.", None)
         return (", ".join(f"[{t['list_name']}] {t['title']}" for t in items), None)
 
+    def get_weather(args: dict[str, Any]) -> tuple:
+        if weather is None:
+            return ("Weather tool is not configured.", None)
+        city = str(args.get("city") or "").strip()
+        res = weather.get_weather(city)
+        if res.get("ok"):
+            return (res["summary"], None)
+        return (str(res.get("error") or "Could not fetch weather."), None)
+
+    def get_time_date(_args: dict[str, Any]) -> tuple:
+        now = datetime.datetime.now()
+        return (now.strftime("It is %I:%M %p on %A, %B %d, %Y.").replace(" 0", " "), None)
+
     return {
         "control_lights": control_lights,
         "set_climate": set_climate,
         "manage_timer": manage_timer,
         "manage_tasks": manage_tasks,
+        "get_weather": get_weather,
+        "get_time_date": get_time_date,
     }

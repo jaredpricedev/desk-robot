@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from brain.fast_path import FastPathRouter, parse_duration_seconds
-from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, build_tool_actions
+from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, WeatherClient, build_tool_actions
 
 
 class FakeHAHttp:
@@ -197,7 +197,10 @@ class TaskTrackerAndLLMToolsTests(unittest.TestCase):
         tasks = TaskTracker(":memory:")
 
         schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
-        self.assertEqual(schema_names, {"control_lights", "set_climate", "manage_timer", "manage_tasks"})
+        self.assertEqual(
+            schema_names,
+            {"control_lights", "set_climate", "manage_timer", "manage_tasks", "get_weather", "get_time_date"},
+        )
 
         actions = build_tool_actions(ha, timers, tasks, room_provider=lambda: "office")
         out_light, img = actions["control_lights"]({"target": "kitchen", "on": False})
@@ -212,6 +215,61 @@ class TaskTrackerAndLLMToolsTests(unittest.TestCase):
         self.assertIn("Review PR", out_add)
         out_done, _ = actions["manage_tasks"]({"action": "complete", "title": "Review PR"})
         self.assertIn("Completed", out_done)
+
+        timers.shutdown()
+        tasks.close()
+
+
+class WeatherAndTimeFastPathTests(unittest.TestCase):
+    def test_weather_and_time_fast_path_and_llm_tool(self) -> None:
+        def fake_get(url: str, timeout: float):
+            if "geocoding-api.open-meteo.com" in url:
+                return 200, {"results": [{"name": "Denver", "admin1": "Colorado", "latitude": 39.74, "longitude": -104.99}]}
+            if "api.open-meteo.com" in url:
+                return 200, {
+                    "current": {"temperature_2m": 54.4, "weather_code": 61},
+                    "daily": {"temperature_2m_max": [60.2], "temperature_2m_min": [38.1], "precipitation_probability_max": [70]},
+                }
+            return 404, {}
+
+        weather = WeatherClient(lat=41.88, lon=-87.63, unit="f", location_name="Chicago", http_fn=fake_get)
+        ha = HomeAssistantClient(url="", token="")
+        timers = TimerManager()
+        tasks = TaskTracker(":memory:")
+        router = FastPathRouter(ha, timers, tasks, weather=weather)
+
+        # Local weather
+        w_local = router.try_handle("What's the weather outside?", room_id="office")
+        self.assertIsNotNone(w_local)
+        assert w_local is not None
+        self.assertEqual(w_local.intent, "weather")
+        self.assertEqual(w_local.data["icon"], "drop")
+        self.assertIn("Chicago", w_local.reply)
+        self.assertIn("54", w_local.reply)
+
+        # Named city weather
+        w_city = router.try_handle("What is the weather in Denver?", room_id="office")
+        self.assertIsNotNone(w_city)
+        assert w_city is not None
+        self.assertIn("Denver, Colorado", w_city.reply)
+
+        # Time & Date
+        t_res = router.try_handle("What time is it?", room_id="office")
+        self.assertIsNotNone(t_res)
+        assert t_res is not None
+        self.assertEqual(t_res.intent, "time_now")
+
+        d_res = router.try_handle("What's today's date?", room_id="office")
+        self.assertIsNotNone(d_res)
+        assert d_res is not None
+        self.assertEqual(d_res.intent, "date_now")
+
+        # LLM tool handlers
+        actions = build_tool_actions(ha, timers, tasks, weather=weather)
+        wx_text, _ = actions["get_weather"]({"city": "Denver"})
+        self.assertIn("Denver", wx_text)
+        tm_text, _ = actions["get_time_date"]({})
+        self.assertIn("It is", tm_text)
 
         timers.shutdown()
         tasks.close()

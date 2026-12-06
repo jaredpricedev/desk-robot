@@ -8,6 +8,7 @@ Complex, multi-step, or open-ended requests return None to fall back to the LLM
 
 from __future__ import annotations
 
+import datetime
 import re
 import time
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from typing import Any
 from tools.home_assistant import HomeAssistantClient
 from tools.tasks import TaskTracker
 from tools.timers import TimerManager, format_duration
+from tools.weather import WeatherClient
 
 _WORD_NUMBERS: dict[str, int] = {
     "a": 1,
@@ -105,6 +107,27 @@ _TASK_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ── Weather & Time/Date patterns ──────────────────────────────────────────────
+_WEATHER_RE = re.compile(
+    r"^(?:what(?:'s| is)\s+(?:the\s+)?(?:weather|forecast|temperature|temp)|"
+    r"how(?:'s| is)\s+(?:the\s+)?weather|"
+    r"is\s+it\s+(?:raining|going\s+to\s+rain|snowing|cold|hot|warm)|"
+    r"check\s+(?:the\s+)?weather)"
+    r"(?:\s+(?:like|outside|today|right\s+now))*"
+    r"(?:\s+in\s+(?P<city>[a-zA-Z0-9 .,'-]{2,40}))?"
+    r"(?:\s+(?:today|right\s+now|outside))?[?!.]*$",
+    re.IGNORECASE,
+)
+_TIME_RE = re.compile(
+    r"^(?:what(?:'s| is)\s+(?:the\s+)?(?:current\s+)?time|what\s+time\s+is\s+it|"
+    r"tell\s+me\s+the\s+time)[?!.]*$",
+    re.IGNORECASE,
+)
+_DATE_RE = re.compile(
+    r"^(?:what(?:'s| is)\s+(?:today(?:'s)?\s+)?date|what\s+day\s+(?:is\s+it|of\s+the\s+week\s+is\s+it))[?!.]*$",
+    re.IGNORECASE,
+)
+
 
 def parse_duration_seconds(text: str) -> float | None:
     """Parse spoken durations like '5 minutes', '1 hour 15 minutes', '30 sec', 'a minute'."""
@@ -142,10 +165,12 @@ class FastPathRouter:
         ha: HomeAssistantClient,
         timers: TimerManager,
         tasks: TaskTracker,
+        weather: WeatherClient | None = None,
     ) -> None:
         self.ha = ha
         self.timers = timers
         self.tasks = tasks
+        self.weather = weather
 
     def try_handle(self, utterance: str, *, room_id: str = "default") -> FastPathResult | None:
         """Attempt deterministic handling. Returns FastPathResult or None for LLM fallback."""
@@ -158,6 +183,7 @@ class FastPathRouter:
 
         res = (
             self._try_timer(text, room_id)
+            or self._try_weather_or_time(text)
             or self._try_light(text, room_id)
             or self._try_climate(text, room_id)
             or self._try_tasks(text, room_id)
@@ -165,6 +191,35 @@ class FastPathRouter:
         if res is not None:
             res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return res
+
+    # ── Weather & Time/Date ───────────────────────────────────────────────────
+
+    def _try_weather_or_time(self, text: str) -> FastPathResult | None:
+        if _TIME_RE.match(text):
+            now = datetime.datetime.now()
+            pretty = now.strftime("%I:%M %p").lstrip("0")
+            return FastPathResult(True, "time_now", f"It's {pretty}.", "neutral", {"time": pretty})
+
+        if _DATE_RE.match(text):
+            now = datetime.datetime.now()
+            pretty = now.strftime("%A, %B %d").replace(" 0", " ")
+            return FastPathResult(True, "date_now", f"Today is {pretty}.", "neutral", {"date": pretty})
+
+        m = _WEATHER_RE.match(text)
+        if m and self.weather is not None:
+            city = (m.group("city") or "").strip().rstrip("?!.")
+            res = self.weather.get_weather(city)
+            if res.get("ok"):
+                emo = "happy" if res.get("icon") == "sun" else "neutral"
+                return FastPathResult(True, "weather", res["summary"], emo, res)
+            return FastPathResult(
+                True,
+                "weather",
+                str(res.get("error") or "I couldn't reach the weather service right now."),
+                "confused",
+                res,
+            )
+        return None
 
     # ── Lights ────────────────────────────────────────────────────────────────
 
