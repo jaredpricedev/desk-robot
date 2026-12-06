@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import datetime
 import json
 import math
 import os
@@ -65,7 +66,7 @@ from tools import (
 from vision import GuestModeManager, IdentityRecognizer, ProactiveTriggerEngine, ShowAndTellPipeline
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
-from . import computer, config, decisions, drawing, eye_tricks, faces, house_voice, mouth, personality, pictionary, settings
+from . import computer, config, decisions, drawing, eye_tricks, faces, house_voice, initiative, mouth, personality, pictionary, settings
 from . import focus as focus_mode
 from . import watch as watch_mode
 from .body import Body
@@ -101,6 +102,8 @@ memory_store = MemoryStore(config.COMPANION_DB_PATH)
 journal = Journal(memory_store)   # writes each conversation up once it winds down (memory/journal.py)
 _greeting: dict | None = None     # first talk today (or a milestone) not yet greeted: memory_store.note_talk()
 _last_human_at = 0.0
+_sent_to_sleep = False            # "Rocky, sleep": no unprompted lines until someone talks to him again
+speaking_up = initiative.Initiative(min_gap_s=config.PROACTIVE_MIN_GAP_S, quiet_hours=config.PROACTIVE_QUIET_HOURS)
 mood = Mood(*memory_store.load_mood_state())   # his mood: things nudge it, it settles back (memory/mood.py)
 recognizer = IdentityRecognizer(memory_store)
 proactive_engine = ProactiveTriggerEngine()
@@ -1280,7 +1283,8 @@ def where_note() -> str:
 def _human_spoke() -> None:
     """Someone talked to him: count it for the relationship, and note a first talk today or a milestone for his
     hello. The note waits for a reply from the model: a quick "lights on" first thing doesn't use it up."""
-    global _greeting, _last_human_at
+    global _greeting, _last_human_at, _sent_to_sleep
+    _sent_to_sleep = False
     if _greeting is not None and time.time() - _last_human_at > 4 * 3600:
         _greeting = None   # an old one: the moment has passed
     _last_human_at = time.time()
@@ -1300,7 +1304,10 @@ def _today_note() -> str:
     if g is None:
         return ""
     parts = []
+    if g["first_today"] and not speaking_up.first_today(time.time()):
+        g = {**g, "first_today": False}   # he already said hello when you turned up
     if g["first_today"]:
+        speaking_up.mark_greeted(time.time())
         hour = time.localtime().tm_hour
         part = "morning" if hour < 12 else "afternoon" if hour < 17 else "evening"
         parts.append(f"This is the first time you and {g['name']} talk today, and it is {part}. Before your "
@@ -1332,6 +1339,96 @@ async def journal_loop() -> None:
             print(f"  (journal skipped: {e})")
         finally:
             journal.busy = False
+
+
+def _someone_here(now: float) -> bool:
+    """Someone is around: talking to him lately, in front of his camera, or on a room's presence sensor."""
+    if now - _last_human_at < 600:
+        return True
+    if perception is not None and config.PERCEPTION:
+        p = perception.summary()
+        if p.get("live") and p.get("people"):
+            return True
+    return any(r.get("occupied") for r in presence_manager.snapshot().values())
+
+
+def _initiative_state(now: float) -> initiative.State:
+    room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+    return initiative.State(
+        now=now, hour=time.localtime(now).tm_hour, sent_to_sleep=_sent_to_sleep, focus=focus.active,
+        busy=thinking or speaking_now() or game.playing or watcher.active,
+        since_human_s=now - _last_human_at, present=_someone_here(now), muted=proactive_engine.is_muted(room))
+
+
+def _morning_brief() -> tuple[str, str]:
+    """Today's weather and the next thing on the calendar, for a first hello (blocking: network)."""
+    weather = next_event = ""
+    try:
+        w = weather_client.get_weather()
+        if w.get("ok"):
+            weather = w["summary"]
+    except Exception:
+        pass
+    try:
+        ev = calendar_client.next_event() if calendar_client.configured else None
+        if ev and ev["start"].date() == datetime.date.today():
+            next_event = f"{ev['summary']} at {ev['time_str']}"
+    except Exception:
+        pass
+    return weather, next_event
+
+
+async def _speak_up(kind: str, prompt: str) -> None:
+    global awake_until
+    speaking_up.spoke(kind, time.time())
+    print(f"  (speaking up: {kind})")
+    awake_until = max(awake_until, time.time() + config.AWAKE_SECONDS)   # so an answer reaches him without his name
+    await wake_up()
+    await converse(prompt, interruptible=True)
+
+
+_weather_checked = 0.0
+
+
+async def initiative_tick(now: float | None = None) -> str | None:
+    """One look at whether something is worth a word. Returns what he spoke up about, or None."""
+    global _weather_checked
+    now = time.time() if now is None else now
+    s = _initiative_state(now)
+    away = speaking_up.arrival(s.present, now)
+    if away is not None and speaking_up.may("arrival", s):
+        first = speaking_up.first_today(now)
+        weather, next_event = await asyncio.to_thread(_morning_brief) if first else ("", "")
+        if first:
+            speaking_up.mark_greeted(now)
+        await _speak_up("arrival", initiative.arrival_prompt(active_user_name, away, first, weather, next_event))
+        return "arrival"
+    if s.present and speaking_up.may("follow_up", s):
+        due = memory_store.due_follow_ups(now=now, user_name=active_user_name)
+        if due:
+            memory_store.resolve_memory(due[0]["id"])   # asked once, whatever the answer
+            await _speak_up("follow_up", initiative.follow_up_prompt(active_user_name, due[0]["content"]))
+            return "follow_up"
+    if config.PROACTIVE and now - _weather_checked > 2700:
+        _weather_checked = now
+        w = await asyncio.to_thread(weather_client.get_weather)
+        if w.get("ok") and speaking_up.rain_turned(w.get("precip_pct"), now) and s.present \
+                and speaking_up.may("weather", s):
+            await _speak_up("weather", initiative.weather_prompt(w["summary"]))
+            return "weather"
+    return None
+
+
+async def initiative_loop() -> None:
+    """Now and then something is worth a word without being asked (brain/initiative.py decides)."""
+    while True:
+        await asyncio.sleep(15)
+        if brain is None:
+            continue
+        try:
+            await initiative_tick()
+        except Exception as e:
+            print(f"  (initiative check failed: {e})")
 
 
 def _build_brain_context() -> str:
@@ -2623,6 +2720,8 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         # "Rocky, sleep": goodnight line, sleepy face, and only "hey Rocky"
         # wakes him. No brain call.
         awake_until = 0.0
+        global _sent_to_sleep
+        _sent_to_sleep = True
         goodnight = lines["sleep"] if config.CHARACTER else house_voice.goodnight(time.localtime().tm_hour)
         print(f"{config.ROBOT_NAME} [sleepy]: {goodnight}")
         if tracker is not None and tracker.enabled:
@@ -2769,6 +2868,7 @@ async def main() -> None:
         presence_task = asyncio.create_task(presence_loop())
         reminder_task = asyncio.create_task(reminder_loop())
         journal_task = asyncio.create_task(journal_loop())
+        initiative_task = asyncio.create_task(initiative_loop())
         if config.LISTEN_ON_START:
             await start_listening()
         try:
@@ -2787,6 +2887,7 @@ async def main() -> None:
             presence_task.cancel()
             reminder_task.cancel()
             journal_task.cancel()
+            initiative_task.cancel()
             if ears is not None:
                 stop_listening()
 
