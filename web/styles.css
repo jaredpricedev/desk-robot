@@ -88,6 +88,23 @@ body.mode-mirror .mirror-layout {
   margin-top: 4px;
 }
 
+.mirror-wx-range {
+  font-size: 0.95rem;
+  color: #bbbbbb;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mirror-agenda-time {
+  color: #ffb84d;
+  font-variant-numeric: tabular-nums;
+  margin-right: 0.6em;
+}
+
+.mirror-list .muted {
+  color: #777777;
+}
+
 .mirror-center {
   grid-column: 2;
   grid-row: 2;
@@ -98,12 +115,13 @@ body.mode-mirror .mirror-layout {
 }
 
 .mirror-face-canvas {
-  width: min(360px, 85vw);
+  width: min(560px, 80vw);
   height: auto;
   display: block;
 }
 
 .mirror-caption {
+  transition: opacity 1.2s ease;
   margin-top: 12px;
   font-size: 1.15rem;
   color: #ffb84d;

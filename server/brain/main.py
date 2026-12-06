@@ -1176,13 +1176,46 @@ ABILITIES = {
 }
 
 
+# What the screens show from the network (weather, calendar), fetched by screens_loop off the event loop: a
+# broadcast must never wait on a calendar server.
+_screen_info: dict = {"weather": None, "calendar": []}
+
+
+def _fetch_screen_info() -> dict:
+    """Blocking (network): today's weather and the next day's calendar."""
+    info: dict = {"weather": None, "calendar": []}
+    try:
+        w = weather_client.get_weather()
+        if w.get("ok"):
+            info["weather"] = {k: w.get(k) for k in ("temp", "unit", "condition", "high", "low", "precip_pct",
+                                                      "icon", "location")}
+    except Exception as e:
+        print(f"  (weather for the screens failed: {e})")
+    try:
+        info["calendar"] = calendar_client.snapshot()
+    except Exception as e:
+        print(f"  (calendar for the screens failed: {e})")
+    return info
+
+
+async def screens_loop() -> None:
+    """Keep the mirror's weather and calendar fresh: at start, then every ten minutes."""
+    global _screen_info
+    while True:
+        _screen_info = await asyncio.to_thread(_fetch_screen_info)
+        await _broadcast_hub_state()
+        await asyncio.sleep(600)
+
+
 async def _broadcast_hub_state() -> None:
     """Push active_room, timers, reminders, calendar, open tasks, presence, mood, and transcript to clients."""
     momentum = task_tracker.momentum_summary()
+    soon = time.time() + 24 * 3600
     await hub_registry.broadcast_state_sync({
         "timers": timer_manager.snapshot(),
-        "reminders": reminder_manager.snapshot(),
-        "calendar": calendar_client.snapshot(),
+        "reminders": [r for r in reminder_manager.snapshot() if float(r.get("fire_at") or 0) <= soon],
+        "calendar": _screen_info["calendar"],
+        "weather": _screen_info["weather"],
         "tasks": task_tracker.snapshot(),
         "presence": presence_manager.snapshot(),
         "mood": mood.snapshot(),
@@ -2901,6 +2934,7 @@ async def main() -> None:
         reminder_task = asyncio.create_task(reminder_loop())
         journal_task = asyncio.create_task(journal_loop())
         initiative_task = asyncio.create_task(initiative_loop())
+        screens_task = asyncio.create_task(screens_loop())
         if config.LISTEN_ON_START:
             await start_listening()
         try:
@@ -2920,6 +2954,7 @@ async def main() -> None:
             reminder_task.cancel()
             journal_task.cancel()
             initiative_task.cancel()
+            screens_task.cancel()
             if ears is not None:
                 stop_listening()
 

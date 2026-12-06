@@ -32,6 +32,10 @@
     rooms: [],
     timers: [],
     tasks: [],
+    reminders: [],
+    calendar: [],
+    weather: null,
+    saidAt: 0,
     presence: {},
     transcript: [],
     lastHeard: "",
@@ -179,6 +183,9 @@
       if (Array.isArray(payload.rooms)) state.rooms = payload.rooms;
       if (Array.isArray(payload.timers)) state.timers = payload.timers;
       if (Array.isArray(payload.tasks)) state.tasks = payload.tasks;
+      if (Array.isArray(payload.reminders)) state.reminders = payload.reminders;
+      if (Array.isArray(payload.calendar)) state.calendar = payload.calendar;
+      if ("weather" in payload) state.weather = payload.weather || null;
       if (payload.presence && typeof payload.presence === "object") {
         state.presence = payload.presence;
         const mine = payload.presence[roomId];
@@ -195,6 +202,7 @@
       }
       if (payload.last_said && payload.last_said !== state.lastSaid) {
         state.lastSaid = payload.last_said;
+        state.saidAt = Date.now();
         pushTranscript("Rocky", payload.last_said);
       }
       renderState();
@@ -217,40 +225,19 @@
     const activeEl = document.getElementById("active-room-badge");
     if (activeEl) activeEl.textContent = `Active: ${state.activeRoom || "—"}`;
 
-    // Mirror caption + briefing + priorities
+    // Mirror: caption, weather, to-do, today
     const caption = document.getElementById("mirror-caption");
     if (caption) caption.textContent = state.lastSaid || "";
-
-    const prio = document.getElementById("mirror-priorities");
-    if (prio) {
-      prio.innerHTML = "";
-      const top3 = state.tasks.slice(0, 3);
-      if (!top3.length) {
-        prio.innerHTML = '<li class="muted">No open priorities</li>';
-      } else {
-        top3.forEach((t, idx) => {
-          const li = document.createElement("li");
-          li.textContent = `${idx + 1}. ${t.title}`;
-          prio.appendChild(li);
-        });
-      }
-    }
-
-    const briefTitle = document.getElementById("mirror-briefing-title");
-    const briefBody = document.getElementById("mirror-briefing-body");
-    if (briefTitle && briefBody) {
-      const hr = new Date().getHours();
-      if (hr < 12) {
-        briefTitle.textContent = "Morning Launch";
-        briefBody.textContent = `${state.tasks.length} open priorities · Room: ${state.activeRoom}`;
-      } else if (hr < 18) {
-        briefTitle.textContent = "Afternoon Momentum";
-        briefBody.textContent = `${state.completedRecent} completed today · ${state.tasks.length} remaining`;
-      } else {
-        briefTitle.textContent = "Evening Wind-Down";
-        briefBody.textContent = `${state.completedRecent} finished today · Ready for tomorrow`;
-      }
-    }
+    renderWeather();
+    renderMirrorList("mirror-priorities", state.tasks.slice(0, 4).map((t) => ({
+      text: t.title + (t.list_name && t.list_name !== "tasks" ? ` (${t.list_name})` : ""),
+    })), "Nothing on the list");
+    const today = state.calendar.map((e) => ({ time: e.all_day ? "All day" : e.time_str, text: e.summary }))
+      .concat(state.reminders.map((r) => ({
+        time: r.fire_time_str,
+        text: r.kind === "alarm" ? "Alarm" : r.title,
+      })));
+    renderMirrorList("mirror-agenda", today.slice(0, 5), "Nothing scheduled");
 
     // Dashboard tasks checklist
     const taskList = document.getElementById("dash-tasks");
@@ -298,6 +285,43 @@
     }
 
     renderTimers();
+  }
+
+  function renderMirrorList(id, items, empty) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.replaceChildren();
+    if (!items.length) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = empty;
+      el.appendChild(li);
+      return;
+    }
+    items.forEach((item) => {
+      const li = document.createElement("li");
+      if (item.time) {
+        const t = document.createElement("span");
+        t.className = "mirror-agenda-time";
+        t.textContent = item.time;
+        li.appendChild(t);
+      }
+      li.appendChild(document.createTextNode(item.text));
+      el.appendChild(li);
+    });
+  }
+
+  function renderWeather() {
+    const box = document.getElementById("mirror-weather");
+    if (!box) return;
+    const w = state.weather;
+    box.hidden = !w;
+    if (!w) return;
+    document.getElementById("mirror-temp").textContent = `${w.temp}°`;
+    const cond = w.condition ? w.condition.charAt(0).toUpperCase() + w.condition.slice(1) : "";
+    document.getElementById("mirror-wx-meta").textContent = cond;
+    const rain = typeof w.precip_pct === "number" && w.precip_pct >= 20 ? ` · ${w.precip_pct}% rain` : "";
+    document.getElementById("mirror-wx-range").textContent = `H ${w.high}° · L ${w.low}°${rain}`;
   }
 
   function renderTimers() {
@@ -351,6 +375,9 @@
       dEl.textContent = d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
     }
     renderTimers();
+    // What he said fades from the mirror after half a minute: it's a mirror first.
+    const caption = document.getElementById("mirror-caption");
+    if (caption) caption.style.opacity = Date.now() - state.saidAt < 30000 ? "1" : "0";
   }
   setInterval(updateClock, 1000);
   updateClock();
