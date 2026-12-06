@@ -64,7 +64,7 @@ from tools import (
 from vision import GuestModeManager, IdentityRecognizer, ProactiveTriggerEngine, ShowAndTellPipeline
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
-from . import computer, config, decisions, drawing, eye_tricks, faces, mouth, personality, pictionary, settings
+from . import computer, config, decisions, drawing, eye_tricks, faces, house_voice, mouth, personality, pictionary, settings
 from . import focus as focus_mode
 from . import watch as watch_mode
 from .body import Body
@@ -545,7 +545,8 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                     hub_registry.set_active_room(msg_room)
                     eyes.last_heard = cmd_text
                     await _broadcast_hub_state()
-                    asyncio.create_task(_handle_text_command(cmd_text, msg_room))
+                    asyncio.create_task(_handle_text_command(
+                        cmd_text, msg_room, (hub_registry.get_by_ws(websocket) or client).device_type))
                 continue
 
             if ev_type == "mute_proactive":
@@ -1239,9 +1240,43 @@ async def _play_fast_path_trick(fp) -> None:
         await play_trick("scan")
 
 
+# Where a typed or tapped question came from (room, device type); None: the robot's microphone.
+_turn_source: tuple[str, str] | None = None
+_BODY_WORDS = {"desk_robot": "the desk robot", "magic_mirror": "the mirror", "dashboard": "the dashboard"}
+
+
+def _room_words(room_id: str) -> str:
+    return room_id.replace("_", " ").replace("-", " ").strip() or "house"
+
+
+def where_note() -> str:
+    """Which room he's in and which body he's speaking from, so he talks about the right place and only uses the
+    robot's camera and head when the robot is there."""
+    robot = hub_registry.active_robot()
+    robot_room = robot.room_id if robot is not None else None
+    if _turn_source is not None:
+        room, device = _turn_source
+    else:
+        room, device = (robot_room or hub_registry.active_room or config.DEFAULT_ROOM_ID), "desk_robot"
+    line = f"Where you are: the {_room_words(room)}, asked through {_BODY_WORDS.get(device, 'a screen')}."
+    if device != "desk_robot":
+        if robot_room == room:
+            line += " Your robot body is in this room too."
+        elif robot_room:
+            line += (f" Your robot body is in the {_room_words(robot_room)}, so no camera, head or drawing here.")
+        else:
+            line += " Your robot body is not connected, so no camera, head or drawing right now."
+    others = sorted({_room_words(c.room_id) for c in hub_registry.all_clients()
+                     if c.device_type == "magic_mirror" and c.room_id != room})
+    if others:
+        line += " You also have a mirror in the " + ", ".join(others) + "."
+    return line
+
+
 def _build_brain_context() -> str:
     """Inject persisted memory, user profile, mood vector, time-of-day mode, task momentum, and guest mode."""
     parts = [
+        where_note(),
         memory_store.build_context_prompt(
             task_tracker=task_tracker,
             active_user=active_user_name,
@@ -1254,8 +1289,17 @@ def _build_brain_context() -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-async def _handle_text_command(cmd_text: str, room_id: str) -> None:
+async def _handle_text_command(cmd_text: str, room_id: str, device_type: str = "dashboard") -> None:
     """Handle tap-to-talk or typed dashboard commands via Guest Mode, Fast Path, else LLM."""
+    global _turn_source
+    _turn_source = (room_id, device_type)
+    try:
+        await _answer_text_command(cmd_text, room_id)
+    finally:
+        _turn_source = None
+
+
+async def _answer_text_command(cmd_text: str, room_id: str) -> None:
     global awake_until
     for event in events_in_words(cmd_text):
         feel(event)
@@ -1278,6 +1322,7 @@ async def _handle_text_command(cmd_text: str, room_id: str) -> None:
         return
     fp = fast_path_router.try_handle(cmd_text, room_id=room_id)
     if fp is not None:
+        fp.reply = _in_his_words(fp, cmd_text)
         print(f"{config.ROBOT_NAME} [web/fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
         eyes.last_said = fp.reply
         feel("emotion:" + fp.emotion)
@@ -1303,6 +1348,15 @@ async def presence_loop() -> None:
             print(f"(presence poll error: {e})")
 
 
+def _in_his_words(fp, question: str = "") -> str:
+    """A quick home reply the way Rocky says it (brain/house_voice.py); a dashboard character keeps the plain line.
+    It goes into his history too, so he knows what he just did."""
+    reply = fp.reply if config.CHARACTER else house_voice.voice(fp.intent, fp.data, fp.reply, fp.emotion)
+    if brain is not None:
+        brain.remember_exchange(question, reply, fp.emotion)
+    return reply
+
+
 async def _on_timer_fire(rec, fire_room: str) -> None:
     """Announce a finished timer in the user's current active room (room-to-room handoff)."""
     global awake_until
@@ -1316,7 +1370,7 @@ async def _on_timer_fire(rec, fire_room: str) -> None:
     await send_to_robot({"type": "emotion", "name": "excited"})
     feel("timer_done")
     await play_trick("spell", "TIME'S UP")
-    await say(f"Time's up! Your {rec.label} is done.")
+    await say(house_voice.timer_done(rec.label) if not config.CHARACTER else f"Time's up! Your {rec.label} is done.")
     await _broadcast_hub_state()
 
 
@@ -2531,6 +2585,7 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
     active_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
     fp = fast_path_router.try_handle(question, room_id=active_room)
     if fp is not None:
+        fp.reply = _in_his_words(fp, question)
         print(f"{config.ROBOT_NAME} [fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
         feel("emotion:" + fp.emotion)
         await send_to_robot({"type": "emotion", "name": fp.emotion})
@@ -2582,6 +2637,7 @@ async def main() -> None:
     apply_settings(settings.load())
     loop = asyncio.get_running_loop()
     main_loop = loop
+    timer_manager.loop = loop   # timers the model starts from its worker thread ring here
     show_and_tell = ShowAndTellPipeline(capture_fn=lambda _room: best_picture(wait=1.5))
     brain = RobotBrain(
         ABILITIES, quick=computer.QUICK,

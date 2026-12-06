@@ -522,6 +522,8 @@ class FastPathRouter:
             stripped = _DURATION_PART_RE.sub("", body)
             lbl_match = re.search(r"\b(?:called|named|for)\s+(?:the\s+)?([a-z0-9 ]{2,40})", stripped, re.IGNORECASE)
             label = lbl_match.group(1).strip() if lbl_match else ""
+            # "for 12 minutes for pasta": the duration's "for" is left behind once the duration is taken out
+            label = re.sub(r"^(?:(?:for|called|named|the)\s+)+|(?:\s+(?:for|of))+$", "", label, flags=re.IGNORECASE).strip()
             if label.lower() in ("a", "an", "the", "timer", "me"):
                 label = ""
             rec = self.timers.start_timer(dur, label=label, room_id=room_id)
@@ -558,7 +560,7 @@ class FastPathRouter:
             raw_list = (m_add.group("list") or "tasks").strip().lower()
             if raw_list in ("shopping", "grocery", "groceries"):
                 list_name = "shopping"
-            elif raw_list in ("todo", "to-do", "to do", "task", "tasks"):
+            elif raw_list in ("todo", "to-do", "to do", "task", "tasks", "list"):
                 list_name = "tasks"
             else:
                 list_name = raw_list
