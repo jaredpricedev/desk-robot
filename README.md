@@ -652,6 +652,59 @@ The dashboard's status strip shows his mood; hover over it for the numbers.
 It's saved with his memory in `server/data/companion.db`. To change what moves his mood and
 how much, edit `EVENTS` and `ENERGY_BY_HOUR` in `server/memory/mood.py`.
 
+### All over the house
+
+Rocky is the house's engineer, not just a desk helper. The robot is his main
+body, but the mirror and the dashboard are him too, with the same memory.
+Each question tells him which room he's in and which of them it came
+through. From the mirror he knows the camera and head are back on the desk,
+and "lights off" means that room's lights. Timers, lists, alarms and lights
+are answered in his own words, a few ways each, with no model call. When
+something fails, he says so plainly.
+
+### What he remembers
+
+When a conversation winds down, he writes it up in his journal: one short
+model call (`server/memory/journal.py`). It keeps:
+
+- what you did together ("helped fix the printer bed; it was the Z offset")
+- new facts about the people in the house, and which older ones they replace
+- a running joke, if one started
+- anything to ask about later, with a date: "interview on Thursday" becomes
+  "ask how it went" on Thursday evening
+
+The next conversation has all of that in mind. He also counts the days you've
+talked. For the first few days he's curious about you, then an easy friend,
+and after a month an old crewmate who teases and makes callbacks. He says hello
+the first time you talk each day, notices when it's been a few days, marks
+milestones (a week of talking, a year since you met), and has his own
+goodnights. It's all in `server/data/companion.db`; `JOURNAL = False` in
+`server/brain/config.py` turns the journal off.
+
+### When he speaks up
+
+Now and then he says something without being asked
+(`server/brain/initiative.py`):
+
+- **Someone turns up after a couple of hours.** He says hello. The first time
+  that day, he adds the one thing that matters from the weather and your next
+  calendar event.
+- **A follow-up from his journal comes due while you're around.** He asks,
+  once.
+- **The day's rain chance jumps.** He says so.
+
+Most of the time he keeps quiet:
+
+- never between 10 pm and 7 am
+- not during a focus session
+- not after "Rocky, sleep", until you talk to him again
+- not mid-conversation, or while he's talking, playing or watching something
+- at most one unprompted line every 20 minutes
+
+He can also decide a moment isn't worth a word. Change this with
+`PROACTIVE`, `PROACTIVE_QUIET_HOURS` and `PROACTIVE_MIN_GAP_S` in
+`server/brain/config.py`.
+
 ## Make it your own
 
 Everything below is a dashboard setting or a one-file edit. None of it

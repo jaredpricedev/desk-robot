@@ -33,6 +33,19 @@ Software and firmware 0.5.0:
   emotion up to four looks ("variants"). The Faces tab shows them and lets
   you add and edit them in your own packs, and the robot and the web faces
   always show the same one.
+- He lives in the whole house. He knows he's in the robot, the mirror and the
+  dashboard, and which room a question came from. He runs the lights, timers
+  and lists as ship systems, and the quick home replies are in his own words.
+- He remembers. After a conversation, his journal writes down what you did,
+  facts about the people in the house, running jokes, and things to ask
+  about later. He counts the days you've talked, says hello each day, and
+  marks milestones. Over weeks he goes from curious to old crewmate.
+- He speaks up on his own, when it's worth it. He says hello when you turn
+  up (with the day's weather and next event the first time), asks how
+  things went, and mentions when rain moves in. He's quiet at night, in
+  focus sessions and mid-conversation, and says at most one line every 20
+  minutes.
+- Fixed: timers set by the model in conversation never rang.
 - His faces are just eyes now: no mouth in any built-in pack. They stretch a little with his
   voice instead.
 
