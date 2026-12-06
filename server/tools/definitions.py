@@ -323,7 +323,10 @@ def build_tool_actions(
             return ("Specify what to remember or recall.", None)
         if action in ("remember", "add_joke", "add_commitment"):
             kind = "inside_joke" if action == "add_joke" else "commitment" if action == "add_commitment" else "fact"
-            memory.add_memory(kind, content, user_name=user, room_id=_room(), importance=0.8)
+            if kind == "fact":
+                memory.remember_fact(content, user_name=user, room_id=_room(), importance=0.8)
+            else:
+                memory.add_memory(kind, content, user_name=user, room_id=_room(), importance=0.8)
             return (f"Saved to memory ({kind}): {content}", None)
         hits = memory.search_memories(content, limit=4)
         if not hits:

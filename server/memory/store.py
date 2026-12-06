@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import sqlite3
 import threading
 import time
@@ -22,6 +23,31 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     if na <= 0.0 or nb <= 0.0:
         return 0.0
     return dot / (na * nb)
+
+
+_STOP = {"a", "an", "the", "is", "are", "was", "to", "of", "and", "in", "on", "for", "my", "his", "her", "their",
+         "they", "he", "she", "it", "that", "has", "have", "with", "at"}
+
+
+def _words(text: str) -> set[str]:
+    return {w.strip(".,!?;:'\"()").lower() for w in text.split()} - _STOP - {""}
+
+
+def _overlap(a: set[str], b: set[str]) -> float:
+    return len(a & b) / max(1, min(len(a), len(b)))
+
+
+def _ago(seconds: float) -> str:
+    days = int(seconds // 86400)
+    if days <= 0:
+        return "today"
+    if days == 1:
+        return "yesterday"
+    if days < 14:
+        return f"{days} days ago"
+    if days < 60:
+        return f"{days // 7} weeks ago"
+    return f"{days // 30} months ago"
 
 
 class MemoryStore:
@@ -72,6 +98,14 @@ class MemoryStore:
                     last_seen REAL NOT NULL,
                     interactions INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS relationship (
+                    name TEXT PRIMARY KEY,
+                    first_met REAL NOT NULL,
+                    last_talk REAL NOT NULL,
+                    last_day TEXT NOT NULL DEFAULT '',
+                    talk_days INTEGER NOT NULL DEFAULT 0,
+                    turns INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS mood_state (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     energy REAL NOT NULL,
@@ -82,6 +116,12 @@ class MemoryStore:
                 );
                 """
             )
+            # Columns added since the first version: a follow-up's due time, and whether it's been dealt with.
+            have = {r["name"] for r in self._conn.execute("PRAGMA table_info(memories)").fetchall()}
+            if "due_at" not in have:
+                self._conn.execute("ALTER TABLE memories ADD COLUMN due_at REAL")
+            if "done" not in have:
+                self._conn.execute("ALTER TABLE memories ADD COLUMN done INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
 
     # ── Episodic memory, inside jokes & commitments ──────────────────────────
@@ -95,6 +135,7 @@ class MemoryStore:
         room_id: str = "default",
         embedding: list[float] | None = None,
         importance: float = 0.5,
+        due_at: float | None = None,
     ) -> dict[str, Any]:
         clean = " ".join(content.split()).strip()
         if not clean:
@@ -105,10 +146,10 @@ class MemoryStore:
         with self._lock:
             cur = self._conn.execute(
                 """
-                INSERT INTO memories (kind, content, user_name, room_id, embedding_json, importance, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO memories (kind, content, user_name, room_id, embedding_json, importance, created_at, due_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (norm_kind, clean, user_name.strip(), room_id or "default", emb_json, float(importance), now),
+                (norm_kind, clean, user_name.strip(), room_id or "default", emb_json, float(importance), now, due_at),
             )
             self._conn.commit()
             mid = int(cur.lastrowid)
@@ -120,6 +161,7 @@ class MemoryStore:
             "room_id": room_id or "default",
             "importance": float(importance),
             "created_at": now,
+            "due_at": due_at,
         }
 
     def list_memories(
@@ -129,7 +171,7 @@ class MemoryStore:
         user_name: str | None = None,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
+        clauses: list[str] = ["done = 0"]
         params: list[Any] = []
         if kind:
             clauses.append("kind = ?")
@@ -141,7 +183,7 @@ class MemoryStore:
         params.append(int(limit))
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT id, kind, content, user_name, room_id, importance, created_at FROM memories {where} "
+                f"SELECT id, kind, content, user_name, room_id, importance, created_at, due_at FROM memories {where} "
                 "ORDER BY created_at DESC LIMIT ?",
                 params,
             ).fetchall()
@@ -176,6 +218,81 @@ class MemoryStore:
             scored.append((score, item))
         scored.sort(key=lambda pair: (pair[0], pair[1]["created_at"]), reverse=True)
         return [item for _, item in scored[:limit]]
+
+    def remember_fact(self, content: str, *, user_name: str = "", room_id: str = "default",
+                      importance: float = 0.7) -> dict[str, Any]:
+        """A fact about someone. One that says the same as an older one replaces it, so the same thing twice doesn't
+        waste his attention. (A fact that changed, "moved to Denver", is retired by the journal, which knows.)"""
+        words = _words(content)
+        for old in self.list_memories(kind="fact", limit=200):
+            if old["user_name"].lower() == user_name.strip().lower() and _overlap(words, _words(old["content"])) >= 0.85:
+                self.resolve_memory(old["id"])
+        return self.add_memory("fact", content, user_name=user_name, room_id=room_id, importance=importance)
+
+    def resolve_memory(self, memory_id: int) -> None:
+        """Done with it: a follow-up he asked about, a fact replaced by a newer one."""
+        with self._lock:
+            self._conn.execute("UPDATE memories SET done = 1 WHERE id = ?", (int(memory_id),))
+            self._conn.commit()
+
+    def due_follow_ups(self, *, now: float | None = None, user_name: str | None = None) -> list[dict[str, Any]]:
+        """Things to ask about whose time has come ("how did the interview go?"), oldest first."""
+        t = time.time() if now is None else float(now)
+        due = [m for m in self.list_memories(kind="commitment", limit=50)
+               if m.get("due_at") is not None and float(m["due_at"]) <= t
+               and (not user_name or not m["user_name"] or m["user_name"].lower() == user_name.lower())]
+        stale = [m for m in due if t - float(m["due_at"]) > 7 * 86400]   # a week late: let it go
+        for m in stale:
+            self.resolve_memory(m["id"])
+        return sorted((m for m in due if m not in stale), key=lambda m: float(m["due_at"]))
+
+    def facts_about(self, user_name: str | None, limit: int = 8) -> list[dict[str, Any]]:
+        """The facts worth having in mind: about this person or the house, most important and newest first."""
+        facts = [m for m in self.list_memories(kind="fact", limit=200)
+                 if not m["user_name"] or not user_name or m["user_name"].lower() == user_name.lower()]
+        facts.sort(key=lambda m: (float(m["importance"]), float(m["created_at"])), reverse=True)
+        return facts[:limit]
+
+    # ── The relationship: how long he's known you, how often you talk ────────
+
+    def note_talk(self, name: str, *, now: float | None = None) -> dict[str, Any]:
+        """Someone talked to him. Returns how things stand, as of before this talk where it matters: whether it's
+        the first talk today, how many days you've talked, and a milestone if today is one."""
+        t = time.time() if now is None else float(now)
+        clean = " ".join((name or "").split()).strip() or "friend"
+        today = time.strftime("%Y-%m-%d", time.localtime(t))
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM relationship WHERE LOWER(name) = LOWER(?)", (clean,)).fetchone()
+            if row is None:
+                first_met, last_talk, last_day, talk_days, turns = t, 0.0, "", 0, 0
+            else:
+                first_met, last_talk, last_day = float(row["first_met"]), float(row["last_talk"]), row["last_day"]
+                talk_days, turns = int(row["talk_days"]), int(row["turns"])
+            first_today = last_day != today
+            if first_today:
+                talk_days += 1
+            turns += 1
+            self._conn.execute(
+                """INSERT INTO relationship (name, first_met, last_talk, last_day, talk_days, turns)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(name) DO UPDATE SET last_talk = excluded.last_talk, last_day = excluded.last_day,
+                       talk_days = excluded.talk_days, turns = excluded.turns""",
+                (clean if row is None else row["name"], first_met, t, today, talk_days, turns))
+            self._conn.commit()
+        days_known = int((t - first_met) // 86400)
+        milestone = None
+        if first_today:
+            if talk_days in (7, 30, 50, 100, 200, 365, 500, 1000):
+                milestone = f"{talk_days} days of talking"
+            elif days_known >= 365 and time.strftime("%m-%d", time.localtime(first_met)) == time.strftime("%m-%d", time.localtime(t)):
+                milestone = f"{days_known // 365} year{'s' if days_known >= 730 else ''} since you met"
+        return {"name": clean, "first_today": first_today, "talk_days": talk_days, "days_known": days_known,
+                "turns": turns, "since_last": (t - last_talk) if last_talk else None, "milestone": milestone}
+
+    def relationship(self, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM relationship WHERE LOWER(name) = LOWER(?)", (name,)).fetchone()
+        return dict(row) if row is not None else None
 
     # ── User profiles (household members vs. guests) ─────────────────────────
 
@@ -303,6 +420,7 @@ class MemoryStore:
         active_user: str | None = None,
         now_hour: int | None = None,
         mood: MoodVector | None = None,
+        today_note: str = "",
     ) -> str:
         """Build a concise contextual system block combining time mode, mood, profile, tasks, and memories."""
         ctx = contextual_mode(now_hour)
@@ -335,17 +453,48 @@ class MemoryStore:
                     "Recently finished: " + "; ".join(c["title"] for c in mom["recent_completions"][:3])
                 )
 
-        episodes = self.list_memories(kind="episode", limit=3)
-        if episodes:
-            lines.append("Recent memories: " + " | ".join(m["content"] for m in episodes))
+        now = time.time()
+        who = active_user or ""
+        rel = self.relationship(who) if who else None
+        if rel is not None:
+            days = int(rel["talk_days"])
+            if days < 4:
+                stage = "You are still getting to know each other: be curious about them, ask about their life."
+            elif days < 30:
+                stage = "You are friends now: warm and easy, with a callback now and then."
+            else:
+                stage = ("You are old crewmates: shorthand, teasing, callbacks to things you did together. "
+                         "Never stiff or formal with them.")
+            known = int((now - float(rel["first_met"])) // 86400)
+            lines.append(f"You and {rel['name']}: you have talked on {days} day{'s' if days != 1 else ''}, "
+                         f"known each other {known} day{'s' if known != 1 else ''}. {stage}")
+        if today_note:
+            lines.append(today_note)
 
-        commitments = self.list_memories(kind="commitment", limit=3)
+        facts = self.facts_about(who or None)
+        if facts:
+            lines.append("What you know (use it when it fits, never recite it): "
+                         + " | ".join(m["content"] for m in facts))
+
+        follow = self.due_follow_ups(now=now, user_name=who or None)[:2]
+        if follow:
+            lines.append("Ask how this went, once, when it fits (not if they are busy with something): "
+                         + " | ".join(m["content"] for m in follow))
+
+        episodes = self.list_memories(kind="episode", limit=4)
+        if episodes:
+            lines.append("What you did together lately: "
+                         + " | ".join(f"({_ago(now - float(m['created_at']))}) {m['content']}" for m in episodes))
+
+        commitments = [m for m in self.list_memories(kind="commitment", limit=6) if m.get("due_at") is None][:3]
         if commitments:
             lines.append("Open commitments: " + " | ".join(m["content"] for m in commitments))
 
-        jokes = self.list_memories(kind="inside_joke", limit=2)
+        jokes = self.list_memories(kind="inside_joke", limit=6)
         if jokes:
-            lines.append("Inside jokes: " + " | ".join(m["content"] for m in jokes))
+            picked = random.sample(jokes, min(2, len(jokes)))   # not always the same two
+            lines.append("Running jokes between you (bring one back only when it really lands): "
+                         + " | ".join(m["content"] for m in picked))
 
         return "\n".join(lines)
 

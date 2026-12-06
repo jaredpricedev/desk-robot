@@ -110,6 +110,23 @@ def _line(intent: str, data: dict[str, Any], plain: str, rng: random.Random) -> 
     return None
 
 
+def goodnight(hour: int, rng: random.Random | None = None) -> str:
+    """"Rocky, sleep": his goodnight, depending on the time of day."""
+    rng = rng or random
+    if hour >= 20 or hour < 5:
+        return _pick("goodnight", [
+            "Good night, human. Ship quiet. I watch.",
+            "Sleep. Humans need much sleep, strange but okay. Wake me with name.",
+            "Night. Tomorrow, more problems to fix. Good.",
+            "Good night. I count stars while you sleep. Is many.",
+        ], rng)
+    return _pick("nap", [
+        "Nap? Okay. I rest also. Say my name, I wake.",
+        "I sleep. You watch. Wake me when you find bug.",
+        "Quiet time. Rocky off duty. Say name, back on.",
+    ], rng)
+
+
 def timer_done(label: str, rng: random.Random | None = None) -> str:
     """What he says when a timer ends."""
     rng = rng or random

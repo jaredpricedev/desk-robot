@@ -50,6 +50,7 @@ import websockets
 
 from hub import HubRegistry, PresenceManager, WakeArbitrator, extract_token, make_envelope, parse_message
 from memory import MemoryStore, Mood, events_in_words
+from memory.journal import Journal
 from tools import (
     CalendarClient,
     HomeAssistantClient,
@@ -97,6 +98,9 @@ web_lookup_client = WebLookupClient()
 weather_client = WeatherClient()
 presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
 memory_store = MemoryStore(config.COMPANION_DB_PATH)
+journal = Journal(memory_store)   # writes each conversation up once it winds down (memory/journal.py)
+_greeting: dict | None = None     # first talk today (or a milestone) not yet greeted: memory_store.note_talk()
+_last_human_at = 0.0
 mood = Mood(*memory_store.load_mood_state())   # his mood: things nudge it, it settles back (memory/mood.py)
 recognizer = IdentityRecognizer(memory_store)
 proactive_engine = ProactiveTriggerEngine()
@@ -1273,6 +1277,63 @@ def where_note() -> str:
     return line
 
 
+def _human_spoke() -> None:
+    """Someone talked to him: count it for the relationship, and note a first talk today or a milestone for his
+    hello. The note waits for a reply from the model: a quick "lights on" first thing doesn't use it up."""
+    global _greeting, _last_human_at
+    if _greeting is not None and time.time() - _last_human_at > 4 * 3600:
+        _greeting = None   # an old one: the moment has passed
+    _last_human_at = time.time()
+    try:
+        info = memory_store.note_talk(active_user_name)
+    except Exception as e:   # his memory isn't worth a dropped question
+        print(f"  (relationship note failed: {e})")
+        return
+    if info["first_today"] or info["milestone"]:
+        _greeting = info
+
+
+def _today_note() -> str:
+    """For his context: a hello first, if this is the first talk today. Used up by the reply it goes into."""
+    global _greeting
+    g, _greeting = _greeting, None
+    if g is None:
+        return ""
+    parts = []
+    if g["first_today"]:
+        hour = time.localtime().tm_hour
+        part = "morning" if hour < 12 else "afternoon" if hour < 17 else "evening"
+        parts.append(f"This is the first time you and {g['name']} talk today, and it is {part}. Before your "
+                     "answer, a short hello your own way (a few words, not a speech).")
+        if g.get("since_last") and g["since_last"] > 3 * 86400:
+            parts.append(f"You have not talked in {int(g['since_last'] // 86400)} days. You noticed.")
+    if g.get("milestone"):
+        parts.append(f"Today is a milestone: {g['milestone']}. Mention it once, proud and short.")
+    return " ".join(parts)
+
+
+async def journal_loop() -> None:
+    """When a conversation winds down (he's dozed off and nobody has talked for a minute), write it up."""
+    while True:
+        await asyncio.sleep(20)
+        if brain is None or journal.busy or not config.JOURNAL:
+            continue
+        now = time.time()
+        if now < awake_until + 20 or now - _last_human_at < 60 or not journal.pending(brain.history):
+            continue
+        journal.busy = True
+        try:
+            saved = await asyncio.to_thread(
+                journal.write, brain.client, config.MODEL, list(brain.history), robot=config.ROBOT_NAME,
+                human=active_user_name, room_id=hub_registry.active_room or config.DEFAULT_ROOM_ID)
+            if saved:
+                print(f"  (journal: {json.dumps(saved, ensure_ascii=False)})")
+        except Exception as e:
+            print(f"  (journal skipped: {e})")
+        finally:
+            journal.busy = False
+
+
 def _build_brain_context() -> str:
     """Inject persisted memory, user profile, mood vector, time-of-day mode, task momentum, and guest mode."""
     parts = [
@@ -1281,6 +1342,7 @@ def _build_brain_context() -> str:
             task_tracker=task_tracker,
             active_user=active_user_name,
             mood=mood.now(),
+            today_note=_today_note(),
         )
     ]
     guest_overlay = guest_modes.prompt_overlay()
@@ -1301,6 +1363,7 @@ async def _handle_text_command(cmd_text: str, room_id: str, device_type: str = "
 
 async def _answer_text_command(cmd_text: str, room_id: str) -> None:
     global awake_until
+    _human_spoke()
     for event in events_in_words(cmd_text):
         feel(event)
     gm = guest_modes.detect_command(cmd_text)
@@ -2523,6 +2586,7 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         return
     print(f"{config.HUMAN_NAME}: {text}")
     eyes.last_heard = text
+    _human_spoke()
     if woke and started_at >= awake_until:
         feel("woken")
     for event in events_in_words(question):
@@ -2559,11 +2623,12 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         # "Rocky, sleep": goodnight line, sleepy face, and only "hey Rocky"
         # wakes him. No brain call.
         awake_until = 0.0
-        print(f"{config.ROBOT_NAME} [sleepy]: {lines['sleep']}")
+        goodnight = lines["sleep"] if config.CHARACTER else house_voice.goodnight(time.localtime().tm_hour)
+        print(f"{config.ROBOT_NAME} [sleepy]: {goodnight}")
         if tracker is not None and tracker.enabled:
             await set_tracking(False)   # stop following now, not after the goodnight line
         await send_to_robot({"type": "emotion", "name": "sleepy"})
-        await say(lines["sleep"])
+        await say(goodnight)
         await fall_asleep()
         awake_until = 0.0  # say() doesn't touch it, but be explicit
         return
@@ -2703,6 +2768,7 @@ async def main() -> None:
         mic_task = asyncio.create_task(mic_watch())
         presence_task = asyncio.create_task(presence_loop())
         reminder_task = asyncio.create_task(reminder_loop())
+        journal_task = asyncio.create_task(journal_loop())
         if config.LISTEN_ON_START:
             await start_listening()
         try:
@@ -2720,6 +2786,7 @@ async def main() -> None:
             mic_task.cancel()
             presence_task.cancel()
             reminder_task.cancel()
+            journal_task.cancel()
             if ears is not None:
                 stop_listening()
 

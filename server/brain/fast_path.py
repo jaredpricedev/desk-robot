@@ -341,7 +341,7 @@ class FastPathRouter:
         fact = m.group("fact").strip()
         if not fact or fact.lower().startswith("to "):
             return None  # "remember to ..." is better as a task/reminder
-        saved = self.memory.add_memory("fact", fact, room_id=room_id, importance=0.8)
+        saved = self.memory.remember_fact(fact, room_id=room_id, importance=0.8)
         return FastPathResult(True, "memory_save", f"Locked in. I'll remember that {fact}.", "happy", {"memory": saved})
 
     # ── Home Assistant Scenes, Switches & Sensor Checks ───────────────────────
