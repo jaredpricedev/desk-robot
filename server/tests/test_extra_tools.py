@@ -253,5 +253,30 @@ class WebLookupHAExtrasMemoryAndIntercomTests(unittest.TestCase):
         mem.close()
 
 
+class TimerFromAnotherThreadTests(unittest.TestCase):
+    def test_a_timer_the_model_starts_still_rings(self):
+        """The model's tools run in a worker thread with no event loop: the timer goes to the brain's loop."""
+        import asyncio
+        import threading
+        from tools.timers import TimerManager
+
+        fired: list[str] = []
+
+        async def run():
+            tm = TimerManager(on_fire=lambda rec, room: fired.append(rec.label))
+            tm.loop = asyncio.get_running_loop()
+            for label in ("pasta", "eggs"):
+                t = threading.Thread(target=lambda lb=label: tm.start_timer(1, label=lb))
+                t.start()
+                t.join()
+            t = threading.Thread(target=lambda: tm.cancel_timer(label="eggs"))
+            t.start()
+            t.join()
+            await asyncio.sleep(1.3)
+
+        asyncio.run(run())
+        self.assertEqual(fired, ["pasta"])
+
+
 if __name__ == "__main__":
     unittest.main()

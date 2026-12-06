@@ -14,26 +14,29 @@
       <div id="mirror-date" class="mirror-date">Loading...</div>
     </section>
 
-    <section class="mirror-weather">
-      <div id="mirror-temp" class="mirror-temp">72°</div>
-      <div id="mirror-wx-meta" class="mirror-wx-meta">Local Companion</div>
+    <section class="mirror-weather" id="mirror-weather" hidden>
+      <div id="mirror-temp" class="mirror-temp"></div>
+      <div id="mirror-wx-meta" class="mirror-wx-meta"></div>
+      <div id="mirror-wx-range" class="mirror-wx-range"></div>
+      <ul id="mirror-wx-days" class="mirror-wx-days"></ul>
     </section>
 
     <section class="mirror-center">
       <canvas id="mirror-face" class="mirror-face-canvas" width="360" height="220"></canvas>
-      <div id="mirror-caption" class="mirror-caption"></div>
+      <div id="mirror-caption" class="mirror-caption" aria-live="polite"></div>
+      <div id="now-playing" class="now-playing" hidden></div>
     </section>
 
     <section class="mirror-priorities">
-      <div class="mirror-section-title">Top 3 Priorities</div>
+      <div class="mirror-section-title">To do</div>
       <ul id="mirror-priorities" class="mirror-list"></ul>
     </section>
 
     <section id="mirror-timers" class="mirror-timers"></section>
 
     <section class="mirror-briefing">
-      <div id="mirror-briefing-title" class="mirror-section-title">Daily Briefing</div>
-      <div id="mirror-briefing-body" class="muted" style="color:#ffffff;">Synced with Hub</div>
+      <div class="mirror-section-title">Today</div>
+      <ul id="mirror-agenda" class="mirror-list"></ul>
     </section>
   </main>
 

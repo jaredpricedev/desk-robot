@@ -33,6 +33,7 @@ SAMPLE_RATE = 16_000
 BLOCK_SECONDS = 0.03  # 30 ms per mic block
 BLOCK_SAMPLES = int(SAMPLE_RATE * BLOCK_SECONDS)
 CHUNK_SECONDS = VAD_CHUNK / SAMPLE_RATE  # 32 ms: the VAD's step
+TRANSCRIBE_LOCK = threading.Lock()   # one speech-to-text model, shared with the screens' ears (screen_ears.py)
 
 
 class HighPass:
@@ -275,6 +276,17 @@ def _save_wav(audio: np.ndarray, path: str) -> None:
         pass
 
 
+def voice_of(voiceprint, utterance: np.ndarray):
+    """The clip's voice print (brain/people.py), or None: no model, too short, or it failed."""
+    if voiceprint is None:
+        return None
+    try:
+        return voiceprint(utterance)
+    except Exception as e:   # who said it is worth less than what was said
+        print(f"  (voice print failed: {e})")
+        return None
+
+
 class Ears:
     """Owns the microphone stream and a worker thread. Calls
     on_utterance(text, started_at, ended_at) from the worker thread for every
@@ -297,6 +309,7 @@ class Ears:
         self.mac_error: str | None = None  # why the Mac mic could not be opened, if it couldn't
         self.device_missing: str | None = None  # the input asked for, when it isn't there (the default is open instead)
         self.muted = threading.Event()  # set while Rocky is talking (no echo cancel)
+        self.voiceprint: Callable[[np.ndarray], object] | None = None   # who said it (brain/people.py), if set
         self.source = "mac"             # "mac" or "robot": whose audio is live
         self.level = 0.0                # RMS of the latest live block (for `mic`)
         self._blocks: queue.Queue[np.ndarray | None] = queue.Queue()
@@ -442,9 +455,11 @@ class Ears:
             t0 = time.time()
             self.transcribing = True
             try:
-                text = self.transcriber.transcribe(utterance)
+                with TRANSCRIBE_LOCK:
+                    text = self.transcriber.transcribe(utterance)
             finally:
                 self.transcribing = False
             print(f"  (turn: {segmenter.last_decision}; transcribed in {time.time() - t0:.2f}s)")
             if text:
-                self.on_utterance(text, segmenter.started_at, segmenter.ended_at)
+                voice = voice_of(self.voiceprint, utterance)
+                self.on_utterance(text, segmenter.started_at, segmenter.ended_at, *([voice] if voice is not None else []))

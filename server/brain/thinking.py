@@ -315,6 +315,15 @@ class RobotBrain:
         self._strip_images()
         self._trim_history()
 
+    def remember_exchange(self, question: str, answer: str, emotion: str = "neutral") -> None:
+        """A question the house answered without the model (a timer, a light): into his history all the same, so
+        "what was that timer for?" has an answer. Skipped while he's mid-reply, to keep that turn whole."""
+        if self._inflight is not None or not question or not answer:
+            return
+        self.history += [{"role": "user", "content": question},
+                         {"role": "assistant", "content": f"[{emotion}] {answer}"}]
+        self._trim_history()
+
     def abandon(self) -> None:
         """Forget the question being answered right now (the human kept talking)."""
         if self._inflight is not None:

@@ -202,6 +202,36 @@ class HomeAssistantClient:
             payload["is_volume_muted"] = True
         return self.call_service("media_player", svc, payload)
 
+    def lock_target(self, target: str) -> str:
+        """A spoken lock ("front door", "the back door lock", "all the doors") as an entity id, or "all"."""
+        low = (target or "").strip().lower()
+        if low in self.entity_map:
+            return self.entity_map[low]
+        if low.startswith("lock."):
+            return low
+        bare = re.sub(r"\b(?:the|my|our|a|lock|locks)\b", " ", low)
+        if re.fullmatch(r"\s*(?:all|every|everything|up|house|home|doors?|all\s+(?:of\s+)?(?:the\s+)?doors?|"
+                        r"the\s+house|every\s+door)?\s*", bare):
+            return "all"
+        slug = re.sub(r"[^a-z0-9]+", "_", bare).strip("_")
+        return self.entity_map.get(slug, f"lock.{slug}")
+
+    def control_lock(self, target: str, lock: bool) -> dict[str, Any]:
+        """Lock or unlock a lock entity (or "all" of them)."""
+        entity = self.lock_target(target)
+        res = self.call_service("lock", "lock" if lock else "unlock", {"entity_id": entity})
+        res["entity_id"] = entity
+        return res
+
+    def create_calendar_event(self, entity_id: str, summary: str, start: Any, end: Any, all_day: bool) -> dict[str, Any]:
+        """Add an event to a Home Assistant calendar (Google, CalDAV, local...): calendar.create_event."""
+        data: dict[str, Any] = {"entity_id": entity_id, "summary": summary}
+        if all_day:
+            data.update(start_date=start.date().isoformat(), end_date=end.date().isoformat())
+        else:
+            data.update(start_date_time=start.strftime("%Y-%m-%d %H:%M:%S"), end_date_time=end.strftime("%Y-%m-%d %H:%M:%S"))
+        return self.call_service("calendar", "create_event", data)
+
     def check_state(self, target: str) -> dict[str, Any]:
         """Check a Home Assistant sensor, lock, cover (garage door), or entity state."""
         low = (target or "").strip().lower()

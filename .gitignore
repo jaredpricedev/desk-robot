@@ -16,10 +16,15 @@ firmware/include/secrets.h
 
 # Dashboard settings: personal (your location, your name)
 server/settings.json
+# Your routines (brain/routines.py)
+server/routines.json
 # Perception models: downloaded on first run (brain/perception.py), pinned and checksummed
 server/models/*.task
 server/models/rfdetr_*.onnx
 server/models/siglip_*
+# Voice and face prints models (brain/people.py): downloaded on first use, checksum kept next to them
+server/models/voxceleb_resnet34_LM.onnx*
+server/models/face_recognition_sface_2021dec.onnx*
 
 # Face packs made in the dashboard (export one to share it)
 server/faces/custom/

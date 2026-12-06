@@ -78,7 +78,21 @@ class TimerManager:
         self.active_room_provider = active_room_provider
         self._seq = itertools.count(1)
         self._timers: dict[str, TimerRecord] = {}
-        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._tasks: dict[str, Any] = {}   # asyncio.Task, or a concurrent Future when started from another thread
+        # The brain's event loop. The model's tools run in a worker thread with no loop of their own: a timer
+        # started there is handed to this one, or it would never ring.
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    def _spawn(self, coro: Any) -> Any:
+        """Run a coroutine on the brain's loop, from it or from another thread. None if there's no loop (tests)."""
+        try:
+            return asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            pass
+        if self.loop is not None and self.loop.is_running():
+            return asyncio.run_coroutine_threadsafe(coro, self.loop)
+        coro.close()
+        return None
 
     def start_timer(
         self,
@@ -112,17 +126,12 @@ class TimerManager:
             return
         maybe = self.on_start(rec)
         if asyncio.iscoroutine(maybe):
-            try:
-                asyncio.get_running_loop().create_task(maybe)
-            except RuntimeError:
-                maybe.close()   # no loop running (tests): nothing to show it on
+            self._spawn(maybe)   # no loop running (tests): nothing to show it on
 
     def _schedule(self, rec: TimerRecord) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        self._tasks[rec.timer_id] = loop.create_task(self._wait_and_fire(rec))
+        task = self._spawn(self._wait_and_fire(rec))
+        if task is not None:
+            self._tasks[rec.timer_id] = task
 
     async def _wait_and_fire(self, rec: TimerRecord) -> None:
         try:
@@ -195,10 +204,7 @@ class TimerManager:
         snap = self.snapshot()
         maybe = self.on_change(snap)
         if asyncio.iscoroutine(maybe):
-            try:
-                asyncio.get_running_loop().create_task(maybe)
-            except RuntimeError:
-                maybe.close()
+            self._spawn(maybe)
 
     def shutdown(self) -> None:
         for task in self._tasks.values():

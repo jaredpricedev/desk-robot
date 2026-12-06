@@ -27,13 +27,61 @@ Software and firmware 0.5.0:
   sass and strictness about focus, and it settles back over time, his
   energy following the time of day. It colors how he talks, how often his
   eyes react and how much his head sways, and the dashboard shows it.
-- Every emotion has three looks now, and he picks a different one from last
+- Every emotion has three looks now, in every built-in pack, and he picks a different one from last
   time each time he shows it: crescent, bright or squeezed for happy,
   droopy, puppy or slanted for sad, and so on. Face packs can give an
   emotion up to four looks ("variants"). The Faces tab shows them and lets
   you add and edit them in your own packs, and the robot and the web faces
   always show the same one.
-- Rocky's face is just eyes now: no mouth. They stretch a little with his
+- He lives in the whole house. He knows he's in the robot, the mirror and the
+  dashboard, and which room a question came from. He runs the lights, timers
+  and lists as ship systems, and the quick home replies are in his own words.
+- He remembers. After a conversation, his journal writes down what you did,
+  facts about the people in the house, running jokes, and things to ask
+  about later. He counts the days you've talked, says hello each day, and
+  marks milestones. Over weeks he goes from curious to old crewmate.
+- He speaks up on his own, when it's worth it. He says hello when you turn
+  up (with the day's weather and next event the first time), asks how
+  things went, and mentions when rain moves in. He's quiet at night, in
+  focus sessions and mid-conversation, and says at most one line every 20
+  minutes.
+- The magic mirror: open `http://<brain>:8765/mirror?room=hallway&token=…` on
+  any screen in the house. It shows the weather, today's calendar, timers,
+  lists and reminders, hears "hey Rocky" through its own microphone and
+  answers from its own speaker. Timers set there ring there, and he speaks
+  up wherever you last talked to him. A question both the robot and the
+  mirror heard is answered once.
+- He knows who's talking. "Rocky, my name is Sam": he learns Sam's voice
+  from the next few things they say, and their face from the robot's camera.
+  His memories, the days you've talked and the things to ask about later are
+  kept per person, a voice he doesn't know is a guest, and he says hello by
+  name to whoever walks in. "Who am I?", "learn my voice", "forget my voice".
+  Runs on your computer; the models (about 30 MB) download the first time.
+- Music and sleep sounds: "play some jazz" plays one of nine SomaFM radio
+  stations, "play rain sounds for an hour" one of seven sleep sounds made on
+  the brain. On the mirror you asked at, or the robot (radio there needs
+  ffmpeg on the brain). Stop, pause, resume, louder, quieter, what's playing.
+- Alarms that repeat ("every weekday at 7", "Mondays and Thursdays"), on a
+  named day ("Saturday at 9am"), and ring until you say "I'm up" or
+  "snooze". Reminders repeat too.
+- The forecast for any day this week ("will it rain tomorrow?", "this
+  weekend?"), and four days of it on the mirror.
+- The news: NPR's headlines read out, by topic, or their five-minute
+  bulletin played.
+- "Put lunch with Sam on my calendar tomorrow at noon": into the brain's own
+  calendar, or a Home Assistant one (`HA_CALENDAR`).
+- Locks through Home Assistant: "lock the front door", "lock up". Unlocking
+  by voice is off unless you set `UNLOCK_BY_VOICE` to `pin` or `household`.
+- Routines: "good morning", "good night", "I'm leaving", "I'm home", and
+  your own in `server/routines.json`.
+- Firmware: the robot keeps listening while it plays music.
+- Fixed: "start DJ mode" was sent to Home Assistant.
+- Fixed: a slow Home Assistant held up everything else for seconds.
+- Fixed: after a question at the mirror or dashboard, the robot stopped
+  hearing you until it reconnected.
+- Fixed: lists on the screens emptied each time a device connected.
+- Fixed: timers set by the model in conversation never rang.
+- His faces are just eyes now: no mouth in any built-in pack. They stretch a little with his
   voice instead.
 
 ## v2.2 - 2026-11-24

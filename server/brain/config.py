@@ -188,6 +188,43 @@ CANCEL_MIN_SPEECH = 0.3
 DEBUG_SAVE_UTTERANCE = ""  # set to "debug/last_utterance.wav" to keep the last thing heard, for mic tuning
 AWAKE_SECONDS = 60.0     # after "hey Rocky" he stays awake; each thing you say
                          # resets this clock, and when it runs out he dozes off
+PROACTIVE = True         # he speaks up on his own now and then: arrivals, follow-ups, rain (brain/initiative.py)
+PROACTIVE_QUIET_HOURS = (22, 7)   # never between these hours
+PROACTIVE_MIN_GAP_S = 1200        # at most one unprompted line in this long
+
+# Music and sleep sounds (brain/sound.py): "play some jazz", "rain sounds for an hour", "stop the music".
+MUSIC_VOLUME = 0.6                 # 0..1, on top of the speaker volume; "turn it up/down" changes it
+SLEEP_SOUNDS_MINUTES = 60          # sleep sounds stop (fading out) after this long unless you say; 0 = never
+ALARM_RING_MINUTES = 10            # an alarm rings this long unless stopped or snoozed
+
+# News: "what's the news", "tech news" (headlines read out) and "play the news" (NPR's hourly bulletin).
+# More topics, or other feeds: {"topic": "https://...rss"}; "top" is the one plain "news" reads.
+NEWS_FEEDS: dict = {}
+
+# Adding events by voice ("add dentist to my calendar Tuesday at 3"): they go to the house's own calendar, shown
+# with your CALENDAR_ICS_URL ones, unless this names a Home Assistant calendar ("calendar.family") to add them to.
+HA_CALENDAR = os.environ.get("HA_CALENDAR", "")
+
+# Unlocking doors by voice. Anyone in earshot, or a speaker by the window, can talk to him, so: "never" (he locks,
+# never unlocks), "pin" (say the code from LOCK_PIN in server/.env with it: "unlock the front door, 4 3 2 1") or
+# "household" (only for a voice he knows as one of the household).
+UNLOCK_BY_VOICE = os.environ.get("UNLOCK_BY_VOICE", "never").strip().lower()
+
+# Who's talking (brain/people.py): he learns voices when people introduce themselves ("Rocky, my name is Sam") and
+# faces from the robot's camera, and keeps his memories per person. Both models download on first use (~30 MB).
+VOICE_ID = True
+FACE_ID = True
+# The household, by name (comma-separated, in server/.env): they count as household when they introduce themselves;
+# anyone else is a guest. The first person to introduce themselves is household too, and so is HUMAN_NAME.
+HOUSEHOLD = [n.strip() for n in os.environ.get("HOUSEHOLD", "").split(",") if n.strip()]
+
+# Routines ("good morning", "good night", "I'm leaving", "I'm home", and yours): brain/routines.py and
+# server/routines.json. He tells you how it went in his own words (one model call); False: a plain line, faster.
+ROUTINES_IN_HIS_WORDS = True
+# More radio stations, besides the SomaFM ones built in: {"name": {"url": "https://...mp3", "words": ["jazz"]}}.
+# "words" are what you might call it ("play some <word>"). The robot needs ffmpeg for radio; screens don't.
+RADIO_STATIONS: dict = {}
+JOURNAL = True           # after a conversation, he writes down what's worth remembering (memory/journal.py)
 EYE_TRICKS = True        # his eyes do tricks (brain/eye_tricks.py): words, objects, a spinner while he thinks...
 TRICK_THINKING_AFTER_S = 1.4   # a slow answer: his eyes become a spinner if he hasn't started talking by then
 REACTION_CHANCE = 0.35   # as he starts to answer, how often his eyes react with a trick for his emotion

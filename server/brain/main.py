@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import datetime
 import json
 import math
 import os
@@ -45,11 +46,16 @@ import secrets
 import sys
 import threading
 import time
+import urllib.parse
+from pathlib import Path
 
 import websockets
 
 from hub import HubRegistry, PresenceManager, WakeArbitrator, extract_token, make_envelope, parse_message
 from memory import MemoryStore, Mood, events_in_words
+from memory.journal import Journal
+from tools.calendar_ics import LocalEvents
+from tools.news import NewsClient
 from tools import (
     CalendarClient,
     HomeAssistantClient,
@@ -64,7 +70,7 @@ from tools import (
 from vision import GuestModeManager, IdentityRecognizer, ProactiveTriggerEngine, ShowAndTellPipeline
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
-from . import computer, config, decisions, drawing, eye_tricks, faces, mouth, personality, pictionary, settings
+from . import computer, config, decisions, drawing, eye_tricks, faces, house_voice, initiative, mouth, personality, pictionary, settings
 from . import focus as focus_mode
 from . import watch as watch_mode
 from .body import Body
@@ -73,7 +79,10 @@ from .fast_path import FastPathRouter
 from .stage_directions import emit_timed_choreography, parse_stage_directions
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
-from .eyes import Eyes, rotate_jpeg
+from .screen_ears import ScreenEars
+from .people import FaceModel, People, Speakers, VoiceModel, introduction
+from . import routines, sound
+from .eyes import Eyes, resolve_web_asset, rotate_jpeg
 from .perception import Perception
 from .tracker import Tracker
 
@@ -92,17 +101,29 @@ ha_client = HomeAssistantClient(url=config.HA_URL, token=config.HA_TOKEN)
 task_tracker = TaskTracker(config.COMPANION_DB_PATH)
 timer_manager = TimerManager(active_room_provider=lambda: hub_registry.active_room)
 reminder_manager = ReminderManager(config.COMPANION_DB_PATH, active_room_provider=lambda: hub_registry.active_room)
-calendar_client = CalendarClient()
+calendar_client = CalendarClient(local=LocalEvents(config.COMPANION_DB_PATH))
 web_lookup_client = WebLookupClient()
 weather_client = WeatherClient()
 presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
 memory_store = MemoryStore(config.COMPANION_DB_PATH)
+journal = Journal(memory_store)   # writes each conversation up once it winds down (memory/journal.py)
+_hello_due: dict | None = None     # first talk today (or a milestone) not yet greeted: memory_store.note_talk()
+_last_human_at = 0.0
+_sent_to_sleep = False            # "Rocky, sleep": no unprompted lines until someone talks to him again
+speaking_up = initiative.Initiative(min_gap_s=config.PROACTIVE_MIN_GAP_S, quiet_hours=config.PROACTIVE_QUIET_HOURS)
 mood = Mood(*memory_store.load_mood_state())   # his mood: things nudge it, it settles back (memory/mood.py)
 recognizer = IdentityRecognizer(memory_store)
 proactive_engine = ProactiveTriggerEngine()
 guest_modes = GuestModeManager()
 show_and_tell: ShowAndTellPipeline | None = None
 active_user_name: str = config.HUMAN_NAME
+speaker_role: str = "unknown"   # who's talking, as far as he can tell: "household", "guest" or "unknown"
+people_book = People(memory_store)   # voice and face prints of the people he knows (brain/people.py)
+speakers = Speakers(people_book, config.HUMAN_NAME, [*config.HOUSEHOLD, config.HUMAN_NAME])
+voice_model: VoiceModel | None = None
+face_model: FaceModel | None = None
+faces_seen: dict[str, float] = {}   # who his camera saw lately: name → when
+_turn_voice = None                  # the voice print of what's being answered, if there is one
 voice_backend: VoiceBackend | None = None
 
 
@@ -123,7 +144,15 @@ fast_path_router = FastPathRouter(
     calendar=calendar_client,
     memory=memory_store,
     announce_fn=_announce_room_sync,
+    news=NewsClient(config.NEWS_FEEDS),
+    speaker_role=lambda: speaker_role,
+    unlock_by_voice=config.UNLOCK_BY_VOICE,
+    lock_pin=os.environ.get("LOCK_PIN", ""),
+    ha_calendar=config.HA_CALENDAR,
+    routines=routines.load,
+    human=lambda: active_user_name,
 )
+fast_path_router.sound = lambda cmd, room: _sound_request_sync(cmd, room)   # (defined further down)
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
 MAX_GREETING = 8
 MIN_TOKEN_LEN = 16
@@ -131,10 +160,13 @@ _bad_token = asyncio.Lock()        # wrong tokens wait out their second one at a
 brain: RobotBrain | None = None  # created in main() once the event loop exists
 ears: Ears | None = None
 # (text, when speech began, when it ended, when the transcript was ready)
-heard: asyncio.Queue[tuple[str, float, float, float]] = asyncio.Queue()
+heard: asyncio.Queue[tuple] = asyncio.Queue()   # (text, started_at, ended_at, heard_at[, (room, device)])
+# A mirror's (or dashboard's) own ears, by connection; "loading" while its models load.
+screen_ears: dict = {}
 speech_started = asyncio.Event()  # the human began a new turn (set by the ears)
 awake_until = 0.0  # while time.time() < this, he's awake: no wake word needed
 robot_speak_done = asyncio.Event()  # robot finished playing the last reply
+web_speak_done = asyncio.Event()    # a screen (the mirror) finished playing the last reply
 eyes = Eyes()
 head_moves: asyncio.Queue[tuple[float | None, float | None, bool]] = asyncio.Queue()
 tracker: Tracker | None = None
@@ -338,6 +370,35 @@ async def _init_desk_robot(client) -> None:
     await client.send_json({"type": "asleep", "on": time.time() >= awake_until})
 
 
+WEB_DIR = (Path(__file__).resolve().parents[2] / "web").resolve()
+WEB_PAGES = ("/", "/mirror", "/dashboard", "/web", "/web/")
+
+
+def serve_web_client(connection: websockets.ServerConnection, request) -> object | None:
+    """A plain page load on the robot's port gets the web client (web/: the mirror and the dashboard), so a screen
+    anywhere on the WiFi needs only this address: http://<this computer>:8765/mirror?room=hallway. The files are
+    static and hold no secrets; the page still needs ROBOT_TOKEN to connect. WebSocket upgrades pass through."""
+    if "websocket" in request.headers.get("Upgrade", "").lower():
+        return None
+    path = urllib.parse.urlsplit(request.path).path
+    if path in WEB_PAGES:
+        name = "index.html"
+    elif path.startswith("/web/"):
+        name = path[len("/web/"):]
+    else:
+        return connection.respond(404, "Not found\n")
+    found = resolve_web_asset(WEB_DIR, name)
+    if found is None:
+        return connection.respond(404, "Not found\n")
+    target, ctype = found
+    body = target.read_bytes()
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+    return Response(200, "OK", Headers([
+        ("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-cache"),
+        ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY")]), body)
+
+
 async def handle_robot(websocket: websockets.ServerConnection) -> None:
     global robot_socket, roam_moving_until, robot_peer, robot_heard_at, robot_fw, _greeting, awake_until
     peer = websocket.remote_address[0] if websocket.remote_address else "?"
@@ -418,7 +479,11 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                 kind = message[:1]
                 active_room = hub_registry.active_room
                 if kind == b"\x01" and ears is not None and len(message) % 2 == 1:
-                    if active_room is None or client.room_id == active_room:
+                    sender = hub_registry.get_by_ws(websocket) or client
+                    if sender.device_type != "desk_robot":
+                        _screen_hears(websocket, sender, message[1:])   # a mirror's or dashboard's mic
+                    elif robot_socket is websocket or active_room is None or sender.room_id == active_room:
+                        # The live robot always: a question asked at the mirror mustn't leave it deaf.
                         ears.push_audio(message[1:])  # 1 type byte + whole 16-bit samples
                 elif kind == b"\x02":
                     if robot_socket is websocket or client.room_id == active_room:
@@ -522,15 +587,17 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
 
             if ev_type == "ha_action":
                 domain = str(ev_payload.get("domain") or "light").lower()
-                if domain == "light":
-                    ha_client.control_light(
+                if domain == "light":   # (on a worker thread: Home Assistant can take seconds)
+                    await asyncio.to_thread(
+                        ha_client.control_light,
                         str(ev_payload.get("target") or msg_room),
                         bool(ev_payload.get("on", True)),
                         brightness_pct=ev_payload.get("brightness_pct"),
                         default_area=msg_room,
                     )
                 elif domain == "climate":
-                    ha_client.set_climate(
+                    await asyncio.to_thread(
+                        ha_client.set_climate,
                         str(ev_payload.get("target") or ""),
                         temperature=ev_payload.get("temperature"),
                         hvac_mode=ev_payload.get("hvac_mode"),
@@ -545,7 +612,8 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                     hub_registry.set_active_room(msg_room)
                     eyes.last_heard = cmd_text
                     await _broadcast_hub_state()
-                    asyncio.create_task(_handle_text_command(cmd_text, msg_room))
+                    asyncio.create_task(_handle_text_command(
+                        cmd_text, msg_room, (hub_registry.get_by_ws(websocket) or client).device_type))
                 continue
 
             if ev_type == "mute_proactive":
@@ -594,6 +662,9 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
 
             if ev_type == "state":
                 continue  # heartbeat every 5 s; not worth the console space
+            if ev_type == "speak_done" and (hub_registry.get_by_ws(websocket) or client).device_type != "desk_robot":
+                web_speak_done.set()   # the mirror played its reply
+                continue
             if ev_type == "speak_done":
                 robot_speak_done.set()
                 dry, rssi, nxt = (event.get(k) for k in ("dry_ms", "rssi", "next_ms"))
@@ -620,6 +691,9 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
         pass
     finally:
         removed = hub_registry.unregister(websocket)
+        gone_ears = screen_ears.pop(websocket, None)
+        if isinstance(gone_ears, ScreenEars):
+            gone_ears.stop()
         was_active_robot = robot_socket is websocket
         _sync_active_robot()
         if removed is not None:
@@ -1137,13 +1211,47 @@ ABILITIES = {
 }
 
 
+# What the screens show from the network (weather, calendar), fetched by screens_loop off the event loop: a
+# broadcast must never wait on a calendar server.
+_screen_info: dict = {"weather": None, "calendar": []}
+
+
+def _fetch_screen_info() -> dict:
+    """Blocking (network): today's weather and the next day's calendar."""
+    info: dict = {"weather": None, "calendar": []}
+    try:
+        w = weather_client.get_weather()
+        if w.get("ok"):
+            info["weather"] = {k: w.get(k) for k in ("temp", "unit", "condition", "high", "low", "precip_pct",
+                                                      "icon", "location")}
+            info["weather"]["days"] = (w.get("days") or [])[1:5]   # the next four, for the mirror
+    except Exception as e:
+        print(f"  (weather for the screens failed: {e})")
+    try:
+        info["calendar"] = calendar_client.snapshot()
+    except Exception as e:
+        print(f"  (calendar for the screens failed: {e})")
+    return info
+
+
+async def screens_loop() -> None:
+    """Keep the mirror's weather and calendar fresh: at start, then every ten minutes."""
+    global _screen_info
+    while True:
+        _screen_info = await asyncio.to_thread(_fetch_screen_info)
+        await _broadcast_hub_state()
+        await asyncio.sleep(600)
+
+
 async def _broadcast_hub_state() -> None:
     """Push active_room, timers, reminders, calendar, open tasks, presence, mood, and transcript to clients."""
     momentum = task_tracker.momentum_summary()
+    soon = time.time() + 24 * 3600
     await hub_registry.broadcast_state_sync({
         "timers": timer_manager.snapshot(),
-        "reminders": reminder_manager.snapshot(),
-        "calendar": calendar_client.snapshot(),
+        "reminders": [r for r in reminder_manager.snapshot() if float(r.get("fire_at") or 0) <= soon],
+        "calendar": _screen_info["calendar"],
+        "weather": _screen_info["weather"],
         "tasks": task_tracker.snapshot(),
         "presence": presence_manager.snapshot(),
         "mood": mood.snapshot(),
@@ -1152,6 +1260,7 @@ async def _broadcast_hub_state() -> None:
         "last_heard": eyes.last_heard,
         "last_said": eyes.last_said,
         "completed_recent": momentum["completed_recent"],
+        "sound": jukebox.status(),
     })
 
 
@@ -1185,7 +1294,16 @@ async def _on_reminder_fire(item: dict, fire_room: str) -> None:
     await send_to_robot({"type": "emotion", "name": "excited"})
     feel("timer_done")
     await play_trick("spell", "ALARM!" if kind == "alarm" else label[:18].upper())
-    spoken = f"Alarm! {label}." if kind == "alarm" else f"Reminder: {label}."
+    if kind == "alarm":
+        # It rings until "stop", "I'm up" or "snooze" (or ALARM_RING_MINUTES), pausing while he talks.
+        global _ringing
+        sink = _sound_sink()
+        if sink is not None:
+            _ringing = item
+            await jukebox.play(sound.Playing("alarm", "alarm", until=time.time() + config.ALARM_RING_MINUTES * 60), sink)
+        spoken = house_voice.alarm_ring(label, time.localtime().tm_hour) if not config.CHARACTER else f"Alarm! {label}."
+    else:
+        spoken = f"Reminder: {label}."
     await say(spoken)
     await _broadcast_hub_state()
 
@@ -1239,58 +1357,572 @@ async def _play_fast_path_trick(fp) -> None:
         await play_trick("scan")
 
 
+# Where a typed or tapped question came from (room, device type); None: the robot's microphone.
+_turn_source: tuple[str, str] | None = None
+_BODY_WORDS = {"desk_robot": "the desk robot", "magic_mirror": "the mirror", "dashboard": "the dashboard"}
+
+
+def speaker_screen():
+    """The screen that should say this reply, or None for the robot (or this computer).
+
+    A question typed or heard at a screen with a speaker (the mirror) is answered there. Otherwise, in the active
+    room: the robot if it's there, else a screen with a speaker there. (Timers, reminders and unprompted lines go
+    to the active room, which follows you around the house.)"""
+    if _turn_source is not None:
+        room, device = _turn_source
+        for c in hub_registry.room_clients(room):
+            if c.device_type == device and c.device_type != "desk_robot" and c.has_capability("speaker"):
+                return c
+    else:
+        room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+    here = hub_registry.room_clients(room)
+    if any(c.device_type == "desk_robot" for c in here):
+        return None
+    return next((c for c in here if c.device_type != "desk_robot" and c.has_capability("speaker")), None)
+
+
+def _room_words(room_id: str) -> str:
+    return room_id.replace("_", " ").replace("-", " ").strip() or "house"
+
+
+def where_note() -> str:
+    """Which room he's in and which body he's speaking from, so he talks about the right place and only uses the
+    robot's camera and head when the robot is there."""
+    robot = hub_registry.active_robot()
+    robot_room = robot.room_id if robot is not None else None
+    if _turn_source is not None:
+        room, device = _turn_source
+    else:
+        room, device = (robot_room or hub_registry.active_room or config.DEFAULT_ROOM_ID), "desk_robot"
+    line = f"Where you are: the {_room_words(room)}, asked through {_BODY_WORDS.get(device, 'a screen')}."
+    if device != "desk_robot":
+        if robot_room == room:
+            line += " Your robot body is in this room too."
+        elif robot_room:
+            line += (f" Your robot body is in the {_room_words(robot_room)}, so no camera, head or drawing here.")
+        else:
+            line += " Your robot body is not connected, so no camera, head or drawing right now."
+    others = sorted({_room_words(c.room_id) for c in hub_registry.all_clients()
+                     if c.device_type == "magic_mirror" and c.room_id != room})
+    if others:
+        line += " You also have a mirror in the " + ", ".join(others) + "."
+    return line
+
+
+GUEST = "a guest"   # what Speakers calls a voice it doesn't know
+_speaker_known = False   # this turn's speaker was recognized (or just introduced), not assumed
+
+
+def _face_here(within_s: float = 6.0) -> str | None:
+    """The one person his camera has just seen, if it saw exactly one it knows."""
+    now = time.time()
+    recent = [n for n, at in faces_seen.items() if now - at < within_s]
+    return recent[0] if len(recent) == 1 else None
+
+
+def _who_is_talking() -> None:
+    """Who said what he's answering: their voice if he knows it, else the face in front of him, else the person he
+    was just talking to, else the house's human. His memories (and the unlock rule) follow."""
+    global active_user_name, speaker_role, _speaker_known, _voice_known
+    turn = speakers.heard(_turn_voice)
+    name, role, how = turn.name, turn.role, f"voice {turn.score:.2f}" if _turn_voice is not None else "no voice print"
+    _speaker_known = turn.known
+    if turn.known and _turn_voice is not None and _turn_source is None and turn.name != GUEST:
+        _voice_known = (turn.name, time.time())   # on the robot's mic: the face in front of it may be theirs
+    if not turn.known and _turn_source is None and (face := _face_here()) is not None:
+        name, role, how, _speaker_known = face, "unknown", "face", True   # a face isn't proof enough to unlock a door
+    if name != active_user_name:
+        print(f"  (talking to {name}: {how})")
+    active_user_name, speaker_role = name, role
+
+
+def _speaker_label() -> str:
+    return active_user_name if speakers.active() else config.HUMAN_NAME
+
+
+def _said_by(question: str) -> str:
+    """What the model is given: with more than one person around, who said it (so his history and journal know)."""
+    if not speakers.active() or active_user_name == config.HUMAN_NAME:
+        return question
+    return f"[{active_user_name}] {question}"
+
+
+def _who_note() -> str:
+    """For the model: who is talking, when it isn't simply the house's human."""
+    if not speakers.active() or active_user_name == config.HUMAN_NAME:
+        return ""
+    if active_user_name == GUEST:
+        return (f"Who's talking: a voice you don't know (not {config.HUMAN_NAME}, as far as you can tell). Be your "
+                "usual self with them; ask their name if it fits. Their lines start with [a guest].")
+    return (f"Who's talking: {active_user_name}, not {config.HUMAN_NAME} (you know their voice). Their lines start "
+            f"with [{active_user_name}]; what you remember about them is above.")
+
+
+async def _introductions(said: str) -> bool:
+    """"My name is Sam", "who am I?", "learn my voice", "forget my voice": answered here. True if it was one."""
+    what = introduction(said, config.ROBOT_NAME.lower())
+    if what is None:
+        return False
+    global active_user_name, speaker_role
+    kind, name = what
+    ears_on = voice_model is not None
+    if kind == "name":
+        if name.lower() == config.ROBOT_NAME.lower():
+            return False
+        result = speakers.introduce(name, _turn_voice)
+        if result == "not_you":
+            line = f"(Someone just said they are {name}, but the voice is not {name}'s voice as you know it. Say so " \
+                   "kindly, in one short line: you won't mix up voices.)"
+            plain = f"You don't sound like {name} to me."
+        else:
+            active_user_name = name
+            speaker_role = "household" if (result == "known" and people_book.role(name) == "household") else "unknown"
+            if result == "new":
+                learning = (" Tell them to keep talking for a bit so you learn their voice." if ears_on else "")
+                line = f"({name} just introduced themselves to you for the first time. Greet them by name in one " \
+                       f"or two short lines.{learning})"
+                plain = f"Nice to meet you, {name}." + (" Keep talking so I learn your voice." if ears_on else "")
+            elif result == "again":
+                line = f"({name}, someone you know, said their name. Greet them in one short line.)"
+                plain = f"Hi, {name}."
+            else:
+                line = f"({name} said their name and it is their voice. Greet them in one short line.)"
+                plain = f"Hi, {name}. I know your voice."
+        print(f"  (introduction: {name}: {result})")
+    elif kind == "who":
+        if not speakers.active():
+            line = f"(Someone asked who they are. You don't know anyone's voice yet; you assume {config.HUMAN_NAME}. " \
+                   "Say so in one short line, and that they can tell you their name.)"
+            plain = f"I think you're {config.HUMAN_NAME}, but I don't know voices yet. Tell me your name."
+        elif _speaker_known and active_user_name != GUEST:
+            line = f"(Someone asked who they are. You know them: {active_user_name}. Say so in one short line.)"
+            plain = f"You're {active_user_name}."
+        elif active_user_name == GUEST:
+            line = "(Someone asked who they are. You don't know their voice. Say so, and ask their name, in one line.)"
+            plain = "I don't know your voice yet. What's your name?"
+        else:
+            line = "(Someone asked who they are, too briefly for you to tell by voice. Ask them to say a whole " \
+                   "sentence, in one short line.)"
+            plain = "Say a whole sentence and I'll tell you."
+    elif kind == "learn":
+        if not ears_on:
+            line = "(Someone asked you to learn their voice, but voice recognition is off. Say so in one line.)"
+            plain = "My voice memory is off right now."
+        elif active_user_name == GUEST or not _speaker_known:
+            line = "(Someone asked you to learn their voice. Ask them their name first, in one short line.)"
+            plain = "Tell me your name first: say \"my name is\" and your name."
+        else:
+            speakers.enrolling = (active_user_name, time.time() + 300, 4)
+            line = f"({active_user_name} asked you to learn their voice. Tell them to keep talking to you for a bit, " \
+                   "in one short line.)"
+            plain = "Keep talking to me for a bit and I'll learn it."
+    else:   # forget
+        if active_user_name == GUEST or not _speaker_known or not people_book.count(active_user_name, "voice") \
+                and not people_book.count(active_user_name, "face"):
+            line = "(Someone asked you to forget their voice; you don't know it. Say so in one short line.)"
+            plain = "I don't know your voice."
+        else:
+            n = people_book.forget(active_user_name)
+            speakers.current = None
+            print(f"  (forgot {n} prints of {active_user_name})")
+            line = f"(You just forgot {active_user_name}'s voice and face, as they asked. Say so in one short line.)"
+            plain = f"Done: I've forgotten your voice and face, {active_user_name}."
+    if config.ROUTINES_IN_HIS_WORDS and brain is not None:
+        await converse(line + " Use no abilities.", interruptible=False)
+    else:
+        await say(plain)
+    return True
+
+
+def _human_spoke() -> None:
+    """Someone talked to him: count it for the relationship, and note a first talk today or a milestone for his
+    hello. The note waits for a reply from the model: a quick "lights on" first thing doesn't use it up."""
+    global _hello_due, _last_human_at, _sent_to_sleep
+    _sent_to_sleep = False
+    _who_is_talking()
+    if _turn_source is not None:   # you're where you asked: timers and unprompted lines follow you there
+        hub_registry.set_active_room(_turn_source[0])
+    elif (robot := hub_registry.active_robot()) is not None:
+        hub_registry.set_active_room(robot.room_id)
+    if _hello_due is not None and time.time() - _last_human_at > 4 * 3600:
+        _hello_due = None   # an old one: the moment has passed
+    _last_human_at = time.time()
+    if active_user_name == GUEST:
+        return   # someone he doesn't know: no relationship to count
+    try:
+        info = memory_store.note_talk(active_user_name)
+    except Exception as e:   # his memory isn't worth a dropped question
+        print(f"  (relationship note failed: {e})")
+        return
+    if info["first_today"] or info["milestone"]:
+        _hello_due = info
+
+
+def _today_note() -> str:
+    """For his context: a hello first, if this is the first talk today. Used up by the reply it goes into."""
+    global _hello_due
+    g, _hello_due = _hello_due, None
+    if g is None:
+        return ""
+    parts = []
+    if g["first_today"] and not speaking_up.first_today(time.time()):
+        g = {**g, "first_today": False}   # he already said hello when you turned up
+    if g["first_today"]:
+        speaking_up.mark_greeted(time.time())
+        hour = time.localtime().tm_hour
+        part = "morning" if hour < 12 else "afternoon" if hour < 17 else "evening"
+        parts.append(f"This is the first time you and {g['name']} talk today, and it is {part}. Before your "
+                     "answer, a short hello your own way (a few words, not a speech).")
+        if g.get("since_last") and g["since_last"] > 3 * 86400:
+            parts.append(f"You have not talked in {int(g['since_last'] // 86400)} days. You noticed.")
+    if g.get("milestone"):
+        parts.append(f"Today is a milestone: {g['milestone']}. Mention it once, proud and short.")
+    return " ".join(parts)
+
+
+async def journal_loop() -> None:
+    """When a conversation winds down (he's dozed off and nobody has talked for a minute), write it up."""
+    while True:
+        await asyncio.sleep(20)
+        if brain is None or journal.busy or not config.JOURNAL:
+            continue
+        now = time.time()
+        if now < awake_until + 20 or now - _last_human_at < 60 or not journal.pending(brain.history):
+            continue
+        journal.busy = True
+        try:
+            saved = await asyncio.to_thread(
+                journal.write, brain.client, config.MODEL, list(brain.history), robot=config.ROBOT_NAME,
+                human=active_user_name, room_id=hub_registry.active_room or config.DEFAULT_ROOM_ID)
+            if saved:
+                print(f"  (journal: {json.dumps(saved, ensure_ascii=False)})")
+        except Exception as e:
+            print(f"  (journal skipped: {e})")
+        finally:
+            journal.busy = False
+
+
+def _someone_here(now: float) -> bool:
+    """Someone is around: talking to him lately, in front of his camera, or on a room's presence sensor."""
+    if now - _last_human_at < 600:
+        return True
+    if perception is not None and config.PERCEPTION:
+        p = perception.summary()
+        if p.get("live") and p.get("people"):
+            return True
+    return any(r.get("occupied") for r in presence_manager.snapshot().values())
+
+
+def _initiative_state(now: float) -> initiative.State:
+    room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+    return initiative.State(
+        now=now, hour=time.localtime(now).tm_hour, sent_to_sleep=_sent_to_sleep, focus=focus.active,
+        busy=thinking or speaking_now() or game.playing or watcher.active,
+        since_human_s=now - _last_human_at, present=_someone_here(now), muted=proactive_engine.is_muted(room))
+
+
+def _morning_brief() -> tuple[str, str]:
+    """Today's weather and the next thing on the calendar, for a first hello (blocking: network)."""
+    weather = next_event = ""
+    try:
+        w = weather_client.get_weather()
+        if w.get("ok"):
+            weather = w["summary"]
+    except Exception:
+        pass
+    try:
+        ev = calendar_client.next_event() if calendar_client.configured else None
+        if ev and ev["start"].date() == datetime.date.today():
+            next_event = f"{ev['summary']} at {ev['time_str']}"
+    except Exception:
+        pass
+    return weather, next_event
+
+
+async def _speak_up(kind: str, prompt: str) -> None:
+    global awake_until
+    speaking_up.spoke(kind, time.time())
+    print(f"  (speaking up: {kind})")
+    awake_until = max(awake_until, time.time() + config.AWAKE_SECONDS)   # so an answer reaches him without his name
+    await wake_up()
+    await converse(prompt, interruptible=True)
+
+
+_weather_checked = 0.0
+
+
+async def initiative_tick(now: float | None = None) -> str | None:
+    """One look at whether something is worth a word. Returns what he spoke up about, or None."""
+    global _weather_checked, active_user_name
+    now = time.time() if now is None else now
+    s = _initiative_state(now)
+    away = speaking_up.arrival(s.present, now)
+    if away is not None and speaking_up.may("arrival", s):
+        first = speaking_up.first_today(now)
+        weather, next_event = await asyncio.to_thread(_morning_brief) if first else ("", "")
+        if first:
+            speaking_up.mark_greeted(now)
+        who = _face_here(15)
+        if who is not None and who != active_user_name:   # he saw who came in
+            print(f"  (that's {who})")
+            active_user_name = who
+        await _speak_up("arrival", initiative.arrival_prompt(active_user_name, away, first, weather, next_event))
+        return "arrival"
+    if s.present and speaking_up.may("follow_up", s):
+        due = memory_store.due_follow_ups(now=now, user_name=active_user_name)
+        if due:
+            memory_store.resolve_memory(due[0]["id"])   # asked once, whatever the answer
+            await _speak_up("follow_up", initiative.follow_up_prompt(active_user_name, due[0]["content"]))
+            return "follow_up"
+    if config.PROACTIVE and now - _weather_checked > 2700:
+        _weather_checked = now
+        w = await asyncio.to_thread(weather_client.get_weather)
+        if w.get("ok") and speaking_up.rain_turned(w.get("precip_pct"), now) and s.present \
+                and speaking_up.may("weather", s):
+            await _speak_up("weather", initiative.weather_prompt(w["summary"]))
+            return "weather"
+    return None
+
+
+async def initiative_loop() -> None:
+    """Now and then something is worth a word without being asked (brain/initiative.py decides)."""
+    while True:
+        await asyncio.sleep(15)
+        if brain is None:
+            continue
+        try:
+            await initiative_tick()
+        except Exception as e:
+            print(f"  (initiative check failed: {e})")
+
+
 def _build_brain_context() -> str:
     """Inject persisted memory, user profile, mood vector, time-of-day mode, task momentum, and guest mode."""
     parts = [
+        where_note(),
         memory_store.build_context_prompt(
             task_tracker=task_tracker,
             active_user=active_user_name,
             mood=mood.now(),
+            today_note=_today_note(),
         )
     ]
+    who = _who_note()
+    if who:
+        parts.append(who)
     guest_overlay = guest_modes.prompt_overlay()
     if guest_overlay:
         parts.append(guest_overlay)
     return "\n\n".join(p for p in parts if p)
 
 
-async def _handle_text_command(cmd_text: str, room_id: str) -> None:
+async def _handle_text_command(cmd_text: str, room_id: str, device_type: str = "dashboard") -> None:
     """Handle tap-to-talk or typed dashboard commands via Guest Mode, Fast Path, else LLM."""
+    global _turn_source
+    _turn_source = (room_id, device_type)
+    try:
+        await _answer_text_command(cmd_text, room_id)
+    finally:
+        _turn_source = None
+
+
+async def _answer_text_command(cmd_text: str, room_id: str) -> None:
     global awake_until
+    _human_spoke()
     for event in events_in_words(cmd_text):
         feel(event)
-    gm = guest_modes.detect_command(cmd_text)
+    if await _introductions(cmd_text):
+        return
+    if await _quick_answer(cmd_text, room_id, via="web/"):
+        return
+    if guest_modes.active_mode:
+        guest_modes.record_turn()
+    await converse(_said_by(cmd_text), interruptible=False)
+    await _broadcast_hub_state()
+
+
+# ── Music and sleep sounds (brain/sound.py) ─────────────────────────────────────────────────────────────────────
+_ringing: dict | None = None   # the alarm ringing now (a reminders row), for "snooze" and "stop"
+_voice_on = None   # where his voice is playing right now: "robot", a screen's websocket, "computer", or None
+
+
+class RobotSink(sound.Sink):
+    """The robot's speaker: the same frames as his voice, flagged as music so it keeps listening (firmware 0.5)."""
+
+    name = "robot"
+
+    async def start(self, playing, volume) -> None:
+        await send_to_robot({"type": "speak_begin", "bytes": 0, "music": True})
+
+    async def frame(self, pcm: bytes) -> None:
+        if robot_socket is not None:
+            await robot_socket.send(b"\x01" + pcm)
+
+    async def stop(self) -> None:
+        if _voice_on != "robot":   # his voice owns the speaker now: leave it be
+            await send_to_robot({"type": "abort_audio"})
+
+    def alive(self) -> bool:
+        return robot_socket is not None
+
+
+class ScreenSink(sound.Sink):
+    """A mirror's or dashboard's speaker (web/app.js): radio by its URL, sleep sounds as 0x04 frames. The page lowers
+    it while he talks there."""
+
+    plays_urls = True
+
+    def __init__(self, client) -> None:
+        self.client = client
+        self.name = f"{client.room_id.replace('_', ' ')} " + ("mirror" if client.device_type == "magic_mirror" else "screen")
+
+    async def start(self, playing, volume) -> None:
+        pcm = not (playing.kind == "radio")
+        await self.client.send_json(make_envelope("sound_play", self.client.room_id, {
+            **playing.to_dict(), "url": "" if pcm else playing.url, "pcm": pcm, "rate": sound.RATE, "volume": volume}))
+
+    async def frame(self, pcm: bytes) -> None:
+        await self.client.websocket.send(b"\x04" + pcm)
+
+    async def stop(self) -> None:
+        await self.client.send_json(make_envelope("sound_stop", self.client.room_id, {}))
+
+    async def volume(self, level: float) -> None:
+        await self.client.send_json(make_envelope("sound_volume", self.client.room_id, {"volume": level}))
+
+    def alive(self) -> bool:
+        return hub_registry.get_by_ws(self.client.websocket) is not None
+
+
+jukebox = sound.Jukebox(voice_busy=lambda sink: isinstance(sink, RobotSink) and _voice_on == "robot",
+                        on_change=lambda: _broadcast_hub_state())
+sound.STATIONS.update(config.RADIO_STATIONS)
+jukebox.volume = config.MUSIC_VOLUME
+
+
+def _sound_sink() -> sound.Sink | None:
+    """Where music goes: the screen you asked (or the room you're in, when the robot isn't there), else the robot."""
+    screen = speaker_screen()
+    if screen is not None:
+        return ScreenSink(screen)
+    if robot_socket is not None:
+        return RobotSink()
+    return None
+
+
+async def _sound_request(cmd: dict, room_id: str) -> dict:
+    """The fast path's music, sleep-sound and ringing-alarm commands (see FastPathRouter._try_sound)."""
+    global _ringing
+    action = cmd.get("action")
+    if action == "play":
+        sink = _sound_sink()
+        if sink is None:
+            return {"ok": False, "error": "no_speaker"}
+        kind, name = cmd["kind"], cmd["name"]
+        url = (cmd.get("url") or sound.STATIONS[name]["url"]) if kind == "radio" else ""
+        if kind == "radio" and not sink.plays_urls and not sound.have_ffmpeg():
+            return {"ok": False, "error": "no_ffmpeg"}
+        seconds = cmd.get("seconds") or (config.SLEEP_SOUNDS_MINUTES * 60 if kind == "sleep" else 0)
+        await jukebox.play(sound.Playing(kind, name, url, time.time() + seconds if seconds else 0.0,
+                                         label=str(cmd.get("label") or "")), sink)
+        return {"ok": True, **(jukebox.status() or {}), "seconds": seconds}
+    if action == "snooze":
+        item, _ringing = _ringing, None
+        if jukebox.now is None or jukebox.now.kind != "alarm":
+            return {"ok": False}
+        await jukebox.stop()
+        seconds = float(cmd.get("seconds") or 9 * 60)
+        title = (item or {}).get("title") or "Alarm"
+        rec = await asyncio.to_thread(reminder_manager.add_reminder, title, time.time() + seconds, kind="alarm",
+                                      room_id=room_id)
+        await _broadcast_hub_state()
+        return {"ok": True, "seconds": seconds, "until_str": rec["fire_time_str"]}
+    if action == "stop":
+        item = _ringing if (jukebox.now is not None and jukebox.now.kind == "alarm") else None
+        _ringing = None
+        res = {"ok": await jukebox.stop()}
+        if item is not None and item.get("next_str"):
+            res["next_str"] = item["next_str"]    # a repeating alarm: when it's back
+        return res
+    if action == "resume":
+        ok = await jukebox.resume()
+        return {"ok": ok, **(jukebox.status() or {})}
+    if action == "volume":
+        if jukebox.now is None:
+            return {"ok": False}
+        level = float(cmd["level"]) if cmd.get("level") is not None else jukebox.volume + float(cmd.get("delta", 0))
+        return {"ok": True, "volume": await jukebox.set_volume(level)}
+    status = jukebox.status()
+    return {"ok": status is not None, **(status or {})}
+
+
+def _sound_request_sync(cmd: dict, room_id: str) -> dict:
+    """For the fast path, which runs on a worker thread: do it on the event loop and wait for the answer."""
+    if main_loop is None or not main_loop.is_running():
+        return {"ok": False, "error": "no_speaker"}
+    return asyncio.run_coroutine_threadsafe(_sound_request(cmd, room_id), main_loop).result(timeout=15)
+
+
+async def _quick_answer(question: str, room_id: str, via: str = "") -> bool:
+    """Party modes ("start DJ mode") and the fast path (lights, timers, lists...): answered without the model.
+    The fast path runs on a worker thread: Home Assistant or the weather service taking seconds to answer must not
+    freeze his face, his ears and every screen meanwhile. Returns whether it answered."""
+    global awake_until
+    gm = guest_modes.detect_command(question)
     if gm is not None:
         action, mode = gm
         if action == "stop":
             ended = guest_modes.stop()
             reply = f"Wrapped up {ended.replace('_', ' ')} mode." if ended else "No party mode is running."
-            eyes.last_said = reply
-            await _broadcast_hub_state()
-            await say(reply)
-            return
-        info = guest_modes.activate(mode, room_id=room_id)
-        eyes.last_said = info["intro"]
-        await send_to_robot({"type": "emotion", "name": "excited"})
+        else:
+            reply = guest_modes.activate(mode, room_id=room_id)["intro"]
+            await send_to_robot({"type": "emotion", "name": "excited"})
+        print(f"{config.ROBOT_NAME} [{via}party mode]: {reply}")
+        eyes.last_said = reply
         await _broadcast_hub_state()
-        await say(info["intro"])
+        await say(reply)
         awake_until = time.time() + config.AWAKE_SECONDS
-        return
-    fp = fast_path_router.try_handle(cmd_text, room_id=room_id)
-    if fp is not None:
-        print(f"{config.ROBOT_NAME} [web/fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
-        eyes.last_said = fp.reply
-        feel("emotion:" + fp.emotion)
-        await send_to_robot({"type": "emotion", "name": fp.emotion})
-        await _play_fast_path_trick(fp)
-        await _broadcast_hub_state()
-        await say(fp.reply)
-        awake_until = time.time() + config.AWAKE_SECONDS
-        return
-    if guest_modes.active_mode:
-        guest_modes.record_turn()
-    await converse(cmd_text, interruptible=False)
+        return True
+    fp = await asyncio.to_thread(fast_path_router.try_handle, question, room_id=room_id)
+    if fp is None:
+        return False
+    if fp.intent == "routine":
+        await _routine_done(fp)
+        return True
+    fp.reply = _in_his_words(fp, question)
+    print(f"{config.ROBOT_NAME} [{via}fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
+    eyes.last_said = fp.reply
+    feel("emotion:" + fp.emotion)
+    await send_to_robot({"type": "emotion", "name": fp.emotion})
+    await _play_fast_path_trick(fp)
     await _broadcast_hub_state()
+    await say(fp.reply)
+    awake_until = time.time() + config.AWAKE_SECONDS
+    return True
+
+
+async def _routine_done(fp) -> None:
+    """A routine ran (brain/routines.py): he tells you about it in his own words, then sleeps if it's bedtime."""
+    global awake_until, _sent_to_sleep
+    data = fp.data
+    print(f"{config.ROBOT_NAME} [routine/{data['routine']}, {fp.elapsed_ms:.0f}ms]: done {data['done']}"
+          + (f", couldn't {data['failed']}" if data["failed"] else ""))
+    await _broadcast_hub_state()
+    if config.ROUTINES_IN_HIS_WORDS and brain is not None:
+        await converse(data["prompt"], interruptible=False)
+    else:
+        eyes.last_said = fp.reply
+        await send_to_robot({"type": "emotion", "name": fp.emotion})
+        await say(fp.reply)
+    if data.get("sleep"):
+        _sent_to_sleep = True
+        if tracker is not None and tracker.enabled:
+            await set_tracking(False)
+        await send_to_robot({"type": "emotion", "name": "sleepy"})
+        await fall_asleep()
+        awake_until = 0.0
+    else:
+        awake_until = time.time() + config.AWAKE_SECONDS
 
 
 async def presence_loop() -> None:
@@ -1301,6 +1933,15 @@ async def presence_loop() -> None:
             await presence_manager.poll_home_assistant(ha_client)
         except Exception as e:
             print(f"(presence poll error: {e})")
+
+
+def _in_his_words(fp, question: str = "") -> str:
+    """A quick home reply the way Rocky says it (brain/house_voice.py); a dashboard character keeps the plain line.
+    It goes into his history too, so he knows what he just did."""
+    reply = fp.reply if config.CHARACTER else house_voice.voice(fp.intent, fp.data, fp.reply, fp.emotion)
+    if brain is not None:
+        brain.remember_exchange(question, reply, fp.emotion)
+    return reply
 
 
 async def _on_timer_fire(rec, fire_room: str) -> None:
@@ -1316,7 +1957,7 @@ async def _on_timer_fire(rec, fire_room: str) -> None:
     await send_to_robot({"type": "emotion", "name": "excited"})
     feel("timer_done")
     await play_trick("spell", "TIME'S UP")
-    await say(f"Time's up! Your {rec.label} is done.")
+    await say(house_voice.timer_done(rec.label) if not config.CHARACTER else f"Time's up! Your {rec.label} is done.")
     await _broadcast_hub_state()
 
 
@@ -1702,12 +2343,20 @@ class SpokenReply:
         if body is not None:
             body.speaking(current_emotion)   # the reply's emotion is on his face by now
         playback_token = barge_in_controller.register_playback(self.abort_playback, room_id=hub_registry.active_room)
+        global _voice_on
         try:
-            if robot_socket is not None and speaker_out == "robot":
+            screen = speaker_screen()
+            if screen is not None:
+                _voice_on = screen.websocket
+                await self._play_screen(first, screen)
+            elif robot_socket is not None and speaker_out == "robot":
+                _voice_on = "robot"
                 await self._play_robot(first)
             else:
+                _voice_on = "computer"
                 await self._play_mac(first)
         finally:
+            _voice_on = None
             barge_in_controller.clear_playback(playback_token)
             if self.text:
                 eyes.last_said = self.text   # before the live track goes, so the page never flicks back
@@ -1731,6 +2380,7 @@ class SpokenReply:
         """Stop active playback immediately on barge-in (flushes queues & unblocks waits)."""
         self._abort()
         robot_speak_done.set()
+        web_speak_done.set()
 
     async def _play_robot(self, first: bytes) -> None:
         """Stream PCM to the robot (docs/protocol.md) and wait until it has played or is aborted."""
@@ -1770,6 +2420,52 @@ class SpokenReply:
             await asyncio.wait_for(robot_speak_done.wait(), timeout=total / 32000 + 5)
         except asyncio.TimeoutError:
             print("(robot never said it finished speaking)")
+
+    async def _play_screen(self, first: bytes, screen) -> None:
+        """Stream the reply to a screen with a speaker (the mirror: web/app.js plays it with WebAudio), the same
+        16 kHz PCM frames and pacing as the robot, and wait until it says it has played it or is cut off."""
+        web_speak_done.clear()
+        ws = screen.websocket
+        room = screen.room_id
+        await screen.send_json(make_envelope("speak_begin", room, {"rate": SpeechTrack.RATE // 2}))
+        self.tl.mark("speaking")
+        self.track.play_from(0, time.time() + self.ROBOT_START_LAG, 0)
+        buf = bytearray()
+        total = 0
+        started = time.monotonic()
+        chunk: bytes | None = first
+        try:
+            while chunk is not None and not self.cancel.is_set():
+                if chunk != self.BREAK:
+                    buf += chunk
+                while len(buf) >= FRAME_BYTES:
+                    if self.cancel.is_set():
+                        return
+                    ahead = total / SpeechTrack.RATE - (time.monotonic() - started)
+                    if ahead > ROBOT_AUDIO_AHEAD_S:
+                        await asyncio.sleep(min(0.05, ahead - ROBOT_AUDIO_AHEAD_S))
+                        continue
+                    await ws.send(b"\x01" + bytes(buf[:FRAME_BYTES]))
+                    del buf[:FRAME_BYTES]
+                    total += FRAME_BYTES
+                    self.track.gave(total)
+                chunk = await self._next()
+            if self.cancel.is_set():
+                return
+            if buf:
+                await ws.send(b"\x01" + bytes(buf))
+                total += len(buf)
+                self.track.gave(total)
+            await screen.send_json(make_envelope("speak_end", room, {}))
+            try:
+                await asyncio.wait_for(web_speak_done.wait(), timeout=total / SpeechTrack.RATE + 5)
+            except asyncio.TimeoutError:
+                print(f"({screen.device_type} in the {room} never said it finished speaking)")
+        except websockets.ConnectionClosed:
+            print(f"({screen.device_type} in the {room} went away mid-reply)")
+        finally:
+            if self.cancel.is_set():
+                await screen.send_json(make_envelope("abort_audio", room, {}))
 
     async def _play_mac(self, first: bytes) -> None:
         """No robot, or the voice set to the computer: play each sentence on the Mac as soon as it's complete."""
@@ -2346,6 +3042,47 @@ async def mic_meter() -> None:
         print("other inputs:", ", ".join(f"[{i}] {d['name']}" for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0))
 
 
+def _screen_hears(websocket, client, pcm: bytes) -> None:
+    """A frame from a screen's microphone (the mirror's page): to that screen's own ears, made on its first frame.
+    Until the main ears are up there's no speech model to share, so those frames are dropped."""
+    got = screen_ears.get(websocket)
+    if isinstance(got, ScreenEars):
+        got.push_audio(pcm)
+        return
+    if got is not None or ears is None:
+        return   # still loading, or it failed once (said so): drop the frame
+    screen_ears[websocket] = "loading"
+    loop = asyncio.get_running_loop()
+    name = f"{client.device_type}[{client.room_id}]"
+
+    def heard_there(text: str, t0: float, t1: float, voice=None) -> None:   # on the event loop
+        now = hub_registry.get_by_ws(websocket)   # its room as it is now (a page can move rooms)
+        if now is not None:
+            heard.put_nowait((text, t0, t1, time.time(), (now.room_id, now.device_type), voice))
+
+    def make() -> ScreenEars:
+        return ScreenEars(name, ears.transcriber, ears.muted,
+                          on_utterance=lambda text, t0, t1, *v: loop.call_soon_threadsafe(heard_there, text, t0, t1, *v),
+                          on_speech_start=lambda: loop.call_soon_threadsafe(speech_began),
+                          voiceprint=voice_model.embed if voice_model is not None else None)
+
+    def ready(fut: asyncio.Future) -> None:
+        try:
+            new = fut.result()
+        except Exception as e:
+            print(f"(couldn't listen through the {name}: {e})")
+            if websocket in screen_ears:
+                screen_ears[websocket] = "failed"
+            return
+        if screen_ears.get(websocket) == "loading":
+            screen_ears[websocket] = new
+            print(f"listening through the {name} too")
+        else:
+            new.stop()   # it went away while loading
+
+    loop.run_in_executor(None, make).add_done_callback(ready)
+
+
 async def start_listening() -> None:
     global ears
     loop = asyncio.get_running_loop()
@@ -2354,8 +3091,8 @@ async def start_listening() -> None:
         ears = await loop.run_in_executor(
             None,
             lambda: Ears(
-                on_utterance=lambda text, t0, t1: loop.call_soon_threadsafe(
-                    heard.put_nowait, (text, t0, t1, time.time())
+                on_utterance=lambda text, t0, t1, *v: loop.call_soon_threadsafe(
+                    heard.put_nowait, (text, t0, t1, time.time(), None, *v)
                 ),
                 on_speech_start=lambda: loop.call_soon_threadsafe(speech_began),
                 on_turn_end=lambda: loop.call_soon_threadsafe(turn_ended),
@@ -2379,6 +3116,80 @@ async def start_listening() -> None:
         print(f"(\"{ears.device_missing}\" isn't plugged in: listening on the default input until it is)")
     pick_mic_source()
     await update_robot_mic()
+    if config.VOICE_ID:
+        asyncio.create_task(_load_voice_model())
+
+
+async def _load_voice_model() -> None:
+    """Voices: loaded after listening starts (the first time it downloads ~26 MB), so it doesn't hold him up."""
+    global voice_model
+    if voice_model is None:
+        try:
+            voice_model = await asyncio.to_thread(VoiceModel)
+        except Exception as e:
+            print(f"(voice recognition off: {e})")
+            return
+    if ears is not None:
+        ears.voiceprint = voice_model.embed
+    for e in screen_ears.values():
+        if isinstance(e, ScreenEars):
+            e.voiceprint = voice_model.embed
+    known = people_book.names("voice")
+    print("voice recognition: on — " + (f"knows {', '.join(known)}" if known else
+                                        f"say \"{config.ROBOT_NAME}, my name is ...\" to be known"))
+
+
+_face_learned: dict[str, float] = {}   # name → when a face print was last added (at most one every 30 s)
+_voice_known: tuple[str, float] = ("", 0.0)   # the last person known by voice on the robot's own mic, and when
+
+
+def _note_faces(found: list, now: float) -> list[str]:
+    """Faces the camera sees: who they are, and, when one face is in view just as someone he knows by voice is
+    talking to the robot, that face is theirs. Returns the names seen."""
+    names = []
+    for _box, vec in found:
+        m = people_book.match("face", vec)
+        if m.name is not None:
+            names.append(m.name)
+            faces_seen[m.name] = now
+            if m.learn and now - _face_learned.get(m.name, 0) > 30:
+                people_book.add(m.name, "face", vec)
+                _face_learned[m.name] = now
+    who, at = _voice_known
+    if len(found) == 1 and who and now - at < 8 and now - _face_learned.get(who, 0) > 30:
+        m = people_book.match("face", found[0][1])
+        if m.name in (None, who):   # nobody else's face
+            people_book.add(who, "face", found[0][1])
+            _face_learned[who] = now
+            faces_seen[who] = now
+            if who not in names:
+                names.append(who)
+                print(f"  (learned a look at {who}'s face)")
+    return names
+
+
+async def faces_loop() -> None:
+    """Every few seconds, who's in front of the robot's camera (brain/people.py)."""
+    global face_model
+    if not config.FACE_ID:
+        return
+    while True:
+        await asyncio.sleep(3)
+        jpeg = eyes.latest()
+        if jpeg is None or hub_registry.active_robot() is None:
+            continue
+        if face_model is None:
+            try:
+                face_model = await asyncio.to_thread(FaceModel)
+            except Exception as e:
+                print(f"(face recognition off: {e})")
+                return
+            print("face recognition: on")
+        try:
+            found = await asyncio.to_thread(face_model.embed, jpeg)
+            await asyncio.to_thread(_note_faces, found, time.time())
+        except Exception as e:
+            print(f"  (face check failed: {e})")
 
 
 def stop_listening() -> None:
@@ -2438,14 +3249,36 @@ async def voice_loop() -> None:
     """Turns what the ears hear into conversations. A bug in one turn must
     not kill the loop (then nothing you say would get through), so each turn
     is guarded."""
+    global _turn_source, _turn_voice
     while True:
         item = await heard.get()
+        source = item[4] if len(item) > 4 else None
+        if _echo_of_last(item[0], source, item[3]):
+            print(f"(heard that in two rooms; once is enough: {item[0]})")
+            continue
+        _turn_source = source   # where it was asked: the answer goes there
+        _turn_voice = item[5] if len(item) > 5 else None   # who asked, if the clip was long enough to tell
         try:
-            await _handle_heard(item)
+            await _handle_heard(item[:4])
         except Exception as e:
             import traceback
             traceback.print_exc()
             print(f"(voice loop error, ignoring that turn: {e})")
+        finally:
+            _turn_source = None
+            _turn_voice = None
+
+
+_last_heard_line: tuple[str, tuple | None, float] = ("", None, 0.0)
+
+
+def _echo_of_last(text: str, source: tuple | None, at: float) -> bool:
+    """The same words from a different mic within a few seconds: the robot and a mirror both heard you."""
+    global _last_heard_line
+    said = normalize(text)
+    last, last_source, last_at = _last_heard_line
+    _last_heard_line = (said, source, at)
+    return bool(said) and said == last and source != last_source and at - last_at < 3.0
 
 
 async def _handle_heard(item: tuple[str, float, float, float]) -> None:
@@ -2467,7 +3300,8 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
     if not woke and started_at >= awake_until:
         print(f"(heard, ignoring: {text})")
         return
-    print(f"{config.HUMAN_NAME}: {text}")
+    _human_spoke()
+    print(f"{_speaker_label()}: {text}")
     eyes.last_heard = text
     if woke and started_at >= awake_until:
         feel("woken")
@@ -2501,15 +3335,23 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         await send_to_robot({"type": "emotion", "name": "neutral"})
         await say(lines["track_off"])
         return
+    if any(p in norm for p in config.SLEEP_PHRASES) and \
+            routines.match(question or text, routines.load(), config.ROBOT_NAME.lower()) is not None:
+        # "Good night" is a routine too (lights off, lock up, tomorrow's first thing), and he sleeps after it.
+        if await _quick_answer(question or text, hub_registry.active_room or config.DEFAULT_ROOM_ID):
+            return
     if any(p in norm for p in config.SLEEP_PHRASES):
         # "Rocky, sleep": goodnight line, sleepy face, and only "hey Rocky"
         # wakes him. No brain call.
         awake_until = 0.0
-        print(f"{config.ROBOT_NAME} [sleepy]: {lines['sleep']}")
+        global _sent_to_sleep
+        _sent_to_sleep = True
+        goodnight = lines["sleep"] if config.CHARACTER else house_voice.goodnight(time.localtime().tm_hour)
+        print(f"{config.ROBOT_NAME} [sleepy]: {goodnight}")
         if tracker is not None and tracker.enabled:
             await set_tracking(False)   # stop following now, not after the goodnight line
         await send_to_robot({"type": "emotion", "name": "sleepy"})
-        await say(lines["sleep"])
+        await say(goodnight)
         await fall_asleep()
         awake_until = 0.0  # say() doesn't touch it, but be explicit
         return
@@ -2527,26 +3369,20 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         await say(lines["wake"])
         awake_until = time.time() + config.AWAKE_SECONDS
         return
+    if await _introductions(question):
+        return
     # Phase 2 Fast Path: intercept deterministic smart-home, timer, and quick list commands (<300ms, no LLM call).
     active_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
-    fp = fast_path_router.try_handle(question, room_id=active_room)
-    if fp is not None:
-        print(f"{config.ROBOT_NAME} [fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
-        feel("emotion:" + fp.emotion)
-        await send_to_robot({"type": "emotion", "name": fp.emotion})
-        await _play_fast_path_trick(fp)
-        await _broadcast_hub_state()
-        await say(fp.reply)
-        awake_until = time.time() + config.AWAKE_SECONDS
+    if await _quick_answer(question, active_room):
         return
-    finished = await converse(question, ended_at, heard_at)
+    finished = await converse(_said_by(question), ended_at, heard_at)
     while not finished:
         # He was cut off while thinking: wait for the rest of the sentence
         # and answer the whole thing once.
         item = await _next_heard()
         if item is None:
             print("  (didn't catch the rest — answering what I heard)")
-            finished = await converse(question)
+            finished = await converse(_said_by(question))
             continue
         text, started_at, ended_at, heard_at = item
         _, more = strip_wake_word(text)
@@ -2554,7 +3390,7 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         question = f"{question} {more}".strip()
         eyes.last_heard = question
         awake_until = time.time() + config.AWAKE_SECONDS
-        finished = await converse(question, ended_at, heard_at)
+        finished = await converse(_said_by(question), ended_at, heard_at)
 
 
 async def console_loop() -> None:
@@ -2582,6 +3418,7 @@ async def main() -> None:
     apply_settings(settings.load())
     loop = asyncio.get_running_loop()
     main_loop = loop
+    timer_manager.loop = loop   # timers the model starts from its worker thread ring here
     show_and_tell = ShowAndTellPipeline(capture_fn=lambda _room: best_picture(wait=1.5))
     brain = RobotBrain(
         ABILITIES, quick=computer.QUICK,
@@ -2640,13 +3477,18 @@ async def main() -> None:
     print("type `ask <question>` to talk to the brain right now\n")
     # Multi-client hub: authentication is strictly enforced via ROBOT_TOKEN on the first message
     # (`hello` or `register`), allowing ESP32 robots, mock WS clients, and LAN web clients to connect.
-    async with websockets.serve(handle_robot, "0.0.0.0", config.PORT, max_size=1024 * 1024):  # snapshots ~40-300 KB
+    async with websockets.serve(handle_robot, "0.0.0.0", config.PORT, max_size=1024 * 1024,
+                                process_request=serve_web_client):  # snapshots ~40-300 KB
         voice_task = asyncio.create_task(voice_loop())
         doze_task = asyncio.create_task(doze_loop())
         head_task = asyncio.create_task(head_loop())
         mic_task = asyncio.create_task(mic_watch())
         presence_task = asyncio.create_task(presence_loop())
         reminder_task = asyncio.create_task(reminder_loop())
+        journal_task = asyncio.create_task(journal_loop())
+        initiative_task = asyncio.create_task(initiative_loop())
+        screens_task = asyncio.create_task(screens_loop())
+        faces_task = asyncio.create_task(faces_loop())
         if config.LISTEN_ON_START:
             await start_listening()
         try:
@@ -2664,6 +3506,10 @@ async def main() -> None:
             mic_task.cancel()
             presence_task.cancel()
             reminder_task.cancel()
+            journal_task.cancel()
+            initiative_task.cancel()
+            screens_task.cancel()
+            faces_task.cancel()
             if ears is not None:
                 stop_listening()
 

@@ -88,6 +88,23 @@ body.mode-mirror .mirror-layout {
   margin-top: 4px;
 }
 
+.mirror-wx-range {
+  font-size: 0.95rem;
+  color: #bbbbbb;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mirror-agenda-time {
+  color: #ffb84d;
+  font-variant-numeric: tabular-nums;
+  margin-right: 0.6em;
+}
+
+.mirror-list .muted {
+  color: #777777;
+}
+
 .mirror-center {
   grid-column: 2;
   grid-row: 2;
@@ -98,12 +115,13 @@ body.mode-mirror .mirror-layout {
 }
 
 .mirror-face-canvas {
-  width: min(360px, 85vw);
+  width: min(560px, 80vw);
   height: auto;
   display: block;
 }
 
 .mirror-caption {
+  transition: opacity 1.2s ease;
   margin-top: 12px;
   font-size: 1.15rem;
   color: #ffb84d;
@@ -390,4 +408,45 @@ input[type="text"], input[type="password"] {
 
 .auth-banner.visible {
   display: flex;
+}
+
+/* Sound is off until someone taps the page (a browser rule; a kiosk can be started to allow it). */
+.sound-prompt {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  background: transparent;
+  border: 1px solid #555555;
+  border-radius: 999px;
+  color: #bbbbbb;
+  font: inherit;
+  font-size: 0.9rem;
+  padding: 6px 16px;
+  cursor: pointer;
+  z-index: 10;
+}
+
+/* What's playing on this screen (music or sleep sounds) */
+.now-playing {
+  margin-top: 0.6rem;
+  font-size: 1rem;
+  letter-spacing: 0.04em;
+  opacity: 0.55;
+  text-align: center;
+}
+
+/* The next few days, under today's weather */
+.mirror-wx-days {
+  list-style: none;
+  margin: 0.8rem 0 0;
+  padding: 0;
+  font-size: 0.95rem;
+  opacity: 0.7;
+}
+.mirror-wx-days li {
+  display: flex;
+  justify-content: space-between;
+  gap: 1.2rem;
+  padding: 0.12rem 0;
 }

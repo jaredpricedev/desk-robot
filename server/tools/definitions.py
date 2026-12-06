@@ -10,7 +10,7 @@ from typing import Any
 from .calendar_ics import CalendarClient
 from .conversions import try_convert_or_math
 from .home_assistant import HomeAssistantClient
-from .reminders import ReminderManager, parse_clock_time
+from .reminders import ReminderManager, parse_repeat, parse_when
 from .tasks import TaskTracker
 from .timers import TimerManager, format_duration
 from .weather import WeatherClient
@@ -91,11 +91,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_weather",
-            "description": "Get live current weather, temperature, high/low, and rain chance for your local area or any named city.",
+            "description": "Get live current weather, temperature, high/low, and rain chance for your local area or any "
+                           "named city, or the forecast for up to seven days ahead.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "city": {"type": "string", "description": "Optional city name (omit for local area)."},
+                    "day": {"type": "string", "description": "Omit for now. Else 'tomorrow', a weekday like 'friday', "
+                                                              "'weekend' or 'week'."},
                 },
             },
         },
@@ -147,7 +150,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "action": {"type": "string", "enum": ["add", "list", "cancel"]},
                     "title": {"type": "string", "description": "Reminder message or alarm label."},
-                    "when": {"type": "string", "description": "Clock time like 'at 4:30 pm', 'tomorrow at 7 am', or 'in 20 minutes'."},
+                    "when": {"type": "string", "description": "Clock time like 'at 4:30 pm', 'tomorrow at 7 am', 'Saturday at 9 am' or 'in 20 minutes'. "
+                                   "To repeat, say so here: 'every weekday at 7 am', 'Mondays and Thursdays at 6 pm', "
+                                   "'every day at 8'."},
                     "kind": {"type": "string", "enum": ["reminder", "alarm"]},
                 },
                 "required": ["action"],
@@ -304,7 +309,8 @@ def build_tool_actions(
         if weather is None:
             return ("Weather tool is not configured.", None)
         city = str(args.get("city") or "").strip()
-        res = weather.get_weather(city)
+        day = str(args.get("day") or "").strip().lower()
+        res = weather.forecast(day, city) if day and day not in ("today", "now") else weather.get_weather(city)
         if res.get("ok"):
             return (res["summary"], None)
         return (str(res.get("error") or "Could not fetch weather."), None)
@@ -323,7 +329,10 @@ def build_tool_actions(
             return ("Specify what to remember or recall.", None)
         if action in ("remember", "add_joke", "add_commitment"):
             kind = "inside_joke" if action == "add_joke" else "commitment" if action == "add_commitment" else "fact"
-            memory.add_memory(kind, content, user_name=user, room_id=_room(), importance=0.8)
+            if kind == "fact":
+                memory.remember_fact(content, user_name=user, room_id=_room(), importance=0.8)
+            else:
+                memory.add_memory(kind, content, user_name=user, room_id=_room(), importance=0.8)
             return (f"Saved to memory ({kind}): {content}", None)
         hits = memory.search_memories(content, limit=4)
         if not hits:
@@ -343,12 +352,13 @@ def build_tool_actions(
         title = str(args.get("title") or "").strip()
         if action == "add":
             when = str(args.get("when") or "").strip()
-            fire_at = parse_clock_time(when)
+            fire_at = parse_when(when)
             if fire_at is None:
                 return (f"Couldn't understand reminder time '{when}'. Try 'at 4:30 pm' or 'in 20 minutes'.", None)
             kind = str(args.get("kind") or "reminder")
-            rec = reminders.add_reminder(title or kind.title(), fire_at, kind=kind, room_id=_room())
-            return (f"Set {rec['kind']} '{rec['title']}' for {rec['fire_time_str']}.", None)
+            rec = reminders.add_reminder(title or kind.title(), fire_at, kind=kind, room_id=_room(),
+                                         repeat=parse_repeat(when))
+            return (f"Set {rec['kind']} '{rec['title']}' for {rec['when_str']}.", None)
         if action == "cancel":
             removed = reminders.cancel_reminder(title)
             if not removed:
@@ -357,7 +367,7 @@ def build_tool_actions(
         items = reminders.list_pending()
         if not items:
             return ("No upcoming alarms or reminders.", None)
-        return ("; ".join(f"{r['kind']}: {r['title']} at {r['fire_time_str']}" for r in items[:5]), None)
+        return ("; ".join(f"{r['kind']}: {r['title']}, {r['when_str']}" for r in items[:5]), None)
 
     def get_calendar(args: dict[str, Any]) -> tuple:
         if calendar is None or not calendar.configured:

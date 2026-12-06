@@ -256,6 +256,7 @@ void Link::handleMessage(const char* json) {
     cmd = String(type) + " " + String(doc["deg"] | 0.0f, 1);
   } else if (!strcmp(type, "speak_begin")) {
     cmd = String("speak_begin ") + String(doc["bytes"] | 0);
+    if (doc["music"] | false) cmd += " music";   // music or sleep sounds: keep listening while it plays
   } else if (!strcmp(type, "speak_end")) {
     cmd = type;
   } else if (!strcmp(type, "trick")) {
