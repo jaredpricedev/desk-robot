@@ -19,11 +19,12 @@ class FakeClient:
     """Answers every call with the same text, and keeps the prompts."""
 
     def __init__(self, answer: str) -> None:
-        self.answer, self.prompts = answer, []
+        self.answer, self.prompts, self.kwargs = answer, [], []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
     def _create(self, **kw):
         self.prompts.append(kw["messages"][0]["content"])
+        self.kwargs.append(kw)
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.answer))])
 
 
@@ -116,6 +117,19 @@ class JournalWriteTests(unittest.TestCase):
         client = FakeClient("not json")
         self.assertIsNone(journal.Journal(store).write(client, "m", HISTORY, robot="Rocky", human="Sam"))
         self.assertIn(f"{fact['id']}: Sam lives in Austin", client.prompts[0])
+
+    def test_skips_unrecognized_guest_and_passes_extra_body(self):
+        store = MemoryStore(":memory:")
+        j = journal.Journal(store)
+        client = FakeClient(json.dumps({"episode": "Talked about robots", "facts": ["Sam builds robots"]}))
+        self.assertIsNone(j.write(client, "m", HISTORY, robot="Rocky", human="a guest"))
+        self.assertEqual(len(client.prompts), 0)
+        self.assertEqual(store.list_memories(), [])
+
+        j2 = journal.Journal(store)
+        extra = {"reasoning": {"enabled": False}}
+        j2.write(client, "m", HISTORY, robot="Rocky", human="Sam", extra_body=extra)
+        self.assertEqual(client.kwargs[0].get("extra_body"), extra)
 
 
 class RelationshipTests(unittest.TestCase):

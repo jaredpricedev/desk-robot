@@ -398,6 +398,7 @@ static void runCommand(String line) {
     Serial.println(F("audio: aborted"));
   } else if (cmd == "barge_in") {
     speaker.abort();
+    musicPlaying = false;
     speakDonePending = false;
     brainMouthLevel = -1.0f;
 #if HAVE_BRAIN
@@ -988,6 +989,7 @@ void loop() {
   loopTime(LP_LINK, t0);
   if (speakDonePending) {
     speakDonePending = false;
+    musicPlaying = false;
     // With how it went, so the brain's log shows a voice that ran dry and the WiFi signal at the time.
     char done[128];
     snprintf(done, sizeof(done), "{\"type\":\"speak_done\",\"dry_ms\":%u,\"wait_ms\":%u,\"next_ms\":%u,\"rssi\":%d}",

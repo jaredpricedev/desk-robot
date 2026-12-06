@@ -241,6 +241,83 @@ class RoutingTests(unittest.TestCase):
         finally:
             reg.active_room, reg.active_robot, main._turn_source, main.memory_store = saved
 
+    def test_interrupted_turn_accepts_six_tuple_from_screen_ears(self):
+        asked: list[str] = []
+
+        async def fake_converse(q, ended_at=None, heard_at=None, interruptible=True):
+            asked.append(q)
+            return len(asked) >= 2   # first attempt cut off, second completes
+
+        async def fake_quick(*_a, **_kw):
+            return False
+
+        async def fake_intro(*_a, **_kw):
+            return False
+
+        async def fake_noop(*_a, **_kw):
+            return False
+
+        async def run():
+            main.heard = asyncio.Queue()
+            # 6-tuple exactly as pushed by ScreenEars / Ears with voiceprint
+            main.heard.put_nowait(("and tell me about Mars", 5.0, 6.0, 6.5, ("hallway", "magic_mirror"), None))
+            main.awake_until = 9e12
+            await main._handle_heard(("hey rocky wait", 1.0, 2.0, 2.5))
+
+        saved = (main.heard, main.awake_until, main.converse, main._quick_answer, main._introductions,
+                 main.wake_up, main.send_to_robot, main.memory_store)
+        try:
+            from memory.store import MemoryStore
+            main.memory_store = MemoryStore(":memory:")
+            main.converse = fake_converse
+            main._quick_answer = fake_quick
+            main._introductions = fake_intro
+            main.wake_up = fake_noop
+            main.send_to_robot = fake_noop
+            asyncio.run(run())
+        finally:
+            (main.heard, main.awake_until, main.converse, main._quick_answer, main._introductions,
+             main.wake_up, main.send_to_robot, main.memory_store) = saved
+        self.assertEqual(len(asked), 2)
+        self.assertIn("and tell me about Mars", asked[1])
+
+    def test_text_and_voice_turns_serialize_without_clobbering_source_or_voice(self):
+        snapshots: list[tuple[str, object, object]] = []
+        voice_entered = asyncio.Event()
+
+        async def fake_handle(item):
+            snapshots.append(("voice_start", main._turn_source, main._turn_voice))
+            voice_entered.set()
+            await asyncio.sleep(0.03)
+            snapshots.append(("voice_end", main._turn_source, main._turn_voice))
+            raise asyncio.CancelledError
+
+        async def fake_answer(cmd_text, room_id):
+            snapshots.append(("text", main._turn_source, main._turn_voice))
+
+        async def run():
+            main.heard = asyncio.Queue()
+            main.heard.put_nowait(("hello", 1.0, 2.0, 3.0, ("hallway", "magic_mirror"), "fake_vec"))
+            vtask = asyncio.create_task(main.voice_loop())
+            await voice_entered.wait()
+            ttask = asyncio.create_task(main._handle_text_command("lights on", "kitchen", "dashboard"))
+            await asyncio.gather(vtask, ttask, return_exceptions=True)
+
+        saved = (main.heard, main._handle_heard, main._answer_text_command)
+        try:
+            main._handle_heard = fake_handle
+            main._answer_text_command = fake_answer
+            asyncio.run(run())
+        finally:
+            main.heard, main._handle_heard, main._answer_text_command = saved
+        self.assertEqual(snapshots, [
+            ("voice_start", ("hallway", "magic_mirror"), "fake_vec"),
+            ("voice_end", ("hallway", "magic_mirror"), "fake_vec"),
+            ("text", ("kitchen", "dashboard"), None),
+        ])
+        self.assertIsNone(main._turn_source)
+        self.assertIsNone(main._turn_voice)
+
 
 if __name__ == "__main__":
     unittest.main()

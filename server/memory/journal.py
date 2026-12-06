@@ -145,11 +145,15 @@ class Journal:
         return list(history)
 
     def write(self, client: Any, model: str, history: list[dict], *, robot: str, human: str,
-              room_id: str = "default", now: float | None = None) -> dict[str, Any] | None:
+              room_id: str = "default", now: float | None = None,
+              extra_body: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Write up the conversation since the last entry. Blocking (one model call): run it off the event loop.
         None if there was nothing worth a call."""
         msgs = self.pending(history)
         if not msgs:
+            return None
+        if not (human or "").strip() or human.strip().lower() == "a guest":
+            self._last = msgs[-1]   # don't save unrecognized guest chatter under "a guest"
             return None
         text, turns = transcript(msgs, robot, human)
         if turns < MIN_HUMAN_TURNS:
@@ -163,8 +167,11 @@ class Journal:
             facts="\n".join(f"{m['id']}: {m['content']}" for m in facts) or "(none)",
             follow_ups="\n".join(f"{m['id']}: {m['content']}" for m in follow) or "(none)",
             transcript=text)
-        reply = client.chat.completions.create(model=model, max_tokens=400,
-                                               messages=[{"role": "user", "content": prompt}])
+        kwargs: dict[str, Any] = {"model": model, "max_tokens": 400,
+                                  "messages": [{"role": "user", "content": prompt}]}
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+        reply = client.chat.completions.create(**kwargs)
         self._last = msgs[-1]   # written up, even if the answer is no use: don't pay for it twice
         data = parse(reply.choices[0].message.content or "")
         if data is None:

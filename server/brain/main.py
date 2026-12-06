@@ -1593,7 +1593,8 @@ async def journal_loop() -> None:
         try:
             saved = await asyncio.to_thread(
                 journal.write, brain.client, config.MODEL, list(brain.history), robot=config.ROBOT_NAME,
-                human=active_user_name, room_id=hub_registry.active_room or config.DEFAULT_ROOM_ID)
+                human=active_user_name, room_id=hub_registry.active_room or config.DEFAULT_ROOM_ID,
+                extra_body=getattr(brain, "_extra", None))
             if saved:
                 print(f"  (journal: {json.dumps(saved, ensure_ascii=False)})")
         except Exception as e:
@@ -1716,14 +1717,31 @@ def _build_brain_context() -> str:
     return "\n\n".join(p for p in parts if p)
 
 
+_turn_lock_loop: asyncio.AbstractEventLoop | None = None
+_turn_lock: asyncio.Lock | None = None
+
+
+def _get_turn_lock() -> asyncio.Lock:
+    """Serialize voice and dashboard turns so they never clobber _turn_source / _turn_voice."""
+    global _turn_lock, _turn_lock_loop
+    loop = asyncio.get_running_loop()
+    if _turn_lock is None or _turn_lock_loop is not loop:
+        _turn_lock = asyncio.Lock()
+        _turn_lock_loop = loop
+    return _turn_lock
+
+
 async def _handle_text_command(cmd_text: str, room_id: str, device_type: str = "dashboard") -> None:
     """Handle tap-to-talk or typed dashboard commands via Guest Mode, Fast Path, else LLM."""
-    global _turn_source
-    _turn_source = (room_id, device_type)
-    try:
-        await _answer_text_command(cmd_text, room_id)
-    finally:
-        _turn_source = None
+    global _turn_source, _turn_voice
+    async with _get_turn_lock():
+        _turn_source = (room_id, device_type)
+        _turn_voice = None
+        try:
+            await _answer_text_command(cmd_text, room_id)
+        finally:
+            _turn_source = None
+            _turn_voice = None
 
 
 async def _answer_text_command(cmd_text: str, room_id: str) -> None:
@@ -3231,7 +3249,7 @@ async def doze_loop() -> None:
         was_awake = awake
 
 
-async def _next_heard() -> tuple[str, float, float, float] | None:
+async def _next_heard() -> tuple | None:
     """Wait for the rest of an interrupted question. Keeps waiting while the
     ears still hear speech; gives up after a few quiet seconds."""
     waited = 0.0
@@ -3256,17 +3274,18 @@ async def voice_loop() -> None:
         if _echo_of_last(item[0], source, item[3]):
             print(f"(heard that in two rooms; once is enough: {item[0]})")
             continue
-        _turn_source = source   # where it was asked: the answer goes there
-        _turn_voice = item[5] if len(item) > 5 else None   # who asked, if the clip was long enough to tell
-        try:
-            await _handle_heard(item[:4])
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            print(f"(voice loop error, ignoring that turn: {e})")
-        finally:
-            _turn_source = None
-            _turn_voice = None
+        async with _get_turn_lock():
+            _turn_source = source   # where it was asked: the answer goes there
+            _turn_voice = item[5] if len(item) > 5 else None   # who asked, if the clip was long enough to tell
+            try:
+                await _handle_heard(item[:4])
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                print(f"(voice loop error, ignoring that turn: {e})")
+            finally:
+                _turn_source = None
+                _turn_voice = None
 
 
 _last_heard_line: tuple[str, tuple | None, float] = ("", None, 0.0)
@@ -3384,9 +3403,9 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
             print("  (didn't catch the rest — answering what I heard)")
             finished = await converse(_said_by(question))
             continue
-        text, started_at, ended_at, heard_at = item
+        text, started_at, ended_at, heard_at = item[:4]
         _, more = strip_wake_word(text)
-        print(f"{config.HUMAN_NAME}: {text}")
+        print(f"{_speaker_label()}: {text}")
         question = f"{question} {more}".strip()
         eyes.last_heard = question
         awake_until = time.time() + config.AWAKE_SECONDS
