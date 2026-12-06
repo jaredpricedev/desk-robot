@@ -100,7 +100,7 @@ weather_client = WeatherClient()
 presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
 memory_store = MemoryStore(config.COMPANION_DB_PATH)
 journal = Journal(memory_store)   # writes each conversation up once it winds down (memory/journal.py)
-_greeting: dict | None = None     # first talk today (or a milestone) not yet greeted: memory_store.note_talk()
+_hello_due: dict | None = None     # first talk today (or a milestone) not yet greeted: memory_store.note_talk()
 _last_human_at = 0.0
 _sent_to_sleep = False            # "Rocky, sleep": no unprompted lines until someone talks to him again
 speaking_up = initiative.Initiative(min_gap_s=config.PROACTIVE_MIN_GAP_S, quiet_hours=config.PROACTIVE_QUIET_HOURS)
@@ -1283,10 +1283,10 @@ def where_note() -> str:
 def _human_spoke() -> None:
     """Someone talked to him: count it for the relationship, and note a first talk today or a milestone for his
     hello. The note waits for a reply from the model: a quick "lights on" first thing doesn't use it up."""
-    global _greeting, _last_human_at, _sent_to_sleep
+    global _hello_due, _last_human_at, _sent_to_sleep
     _sent_to_sleep = False
-    if _greeting is not None and time.time() - _last_human_at > 4 * 3600:
-        _greeting = None   # an old one: the moment has passed
+    if _hello_due is not None and time.time() - _last_human_at > 4 * 3600:
+        _hello_due = None   # an old one: the moment has passed
     _last_human_at = time.time()
     try:
         info = memory_store.note_talk(active_user_name)
@@ -1294,13 +1294,13 @@ def _human_spoke() -> None:
         print(f"  (relationship note failed: {e})")
         return
     if info["first_today"] or info["milestone"]:
-        _greeting = info
+        _hello_due = info
 
 
 def _today_note() -> str:
     """For his context: a hello first, if this is the first talk today. Used up by the reply it goes into."""
-    global _greeting
-    g, _greeting = _greeting, None
+    global _hello_due
+    g, _hello_due = _hello_due, None
     if g is None:
         return ""
     parts = []

@@ -76,5 +76,29 @@ class WhereNoteTests(unittest.TestCase):
             reg.active_robot, reg.all_clients, main._turn_source = old
 
 
+class MainNamesTests(unittest.TestCase):
+    def test_no_top_level_name_is_defined_twice(self):
+        """main.py is long: a new global with an old one's name (a connection counter and a greeting were both
+        "_greeting" once) silently breaks the older code."""
+        import ast
+        import collections
+        from pathlib import Path
+
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "brain" / "main.py").read_text())
+        seen = collections.defaultdict(list)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names = [node.name]
+            elif isinstance(node, ast.Assign):
+                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names = [node.target.id]
+            else:
+                names = []
+            for n in names:
+                seen[n].append(node.lineno)
+        self.assertEqual({k: v for k, v in seen.items() if len(v) > 1}, {})
+
+
 if __name__ == "__main__":
     unittest.main()

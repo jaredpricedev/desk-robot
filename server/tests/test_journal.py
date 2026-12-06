@@ -170,16 +170,16 @@ class RelationshipTests(unittest.TestCase):
 class FirstHelloTests(unittest.TestCase):
     def test_the_hello_note_comes_once(self):
         from brain import main
-        old = (main.memory_store, main._greeting, main._last_human_at)
+        old = (main.memory_store, main._hello_due, main._last_human_at)
         try:
-            main.memory_store, main._greeting = MemoryStore(":memory:"), None
+            main.memory_store, main._hello_due = MemoryStore(":memory:"), None
             main._human_spoke()
             self.assertIn("first time you and", main._today_note())
             self.assertEqual(main._today_note(), "")   # used up by the reply it went into
             main._human_spoke()                        # the second talk today: no hello
             self.assertEqual(main._today_note(), "")
         finally:
-            main.memory_store, main._greeting, main._last_human_at = old
+            main.memory_store, main._hello_due, main._last_human_at = old
 
 
 if __name__ == "__main__":
