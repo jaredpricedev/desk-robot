@@ -101,5 +101,75 @@ class SameListEverywhereTests(unittest.TestCase):
                 self.assertTrue(name in eye_tricks.TRICKS or name in eye_tricks.ICONS or name.isupper(), name)
 
 
+class FastPathAndListenTrickTests(unittest.TestCase):
+    def test_fast_path_intents_play_matching_eye_tricks(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from brain import main
+
+        played: list[tuple] = []
+
+        async def fake_play(name, arg=None, ms=0):
+            played.append((name, arg, ms))
+            return True
+
+        async def run():
+            with patch.object(main, "play_trick", fake_play):
+                await main._play_fast_path_trick(SimpleNamespace(intent="light_on", data={}))
+                await main._play_fast_path_trick(SimpleNamespace(intent="light_off", data={}))
+                await main._play_fast_path_trick(SimpleNamespace(intent="task_add", data={}))
+                await main._play_fast_path_trick(SimpleNamespace(intent="task_complete", data={}))
+                await main._play_fast_path_trick(SimpleNamespace(intent="timer_cancel", data={}))
+                await main._play_fast_path_trick(SimpleNamespace(intent="climate_mode", data={"hvac_mode": "cool"}))
+
+        asyncio.run(run())
+        self.assertEqual(
+            played,
+            [
+                ("icon", "bulb", 0),
+                ("icon", "moon", 0),
+                ("icon", "check", 0),
+                ("icon", "star", 0),
+                ("icon", "x", 0),
+                ("icon", "cloud", 0),
+            ],
+        )
+
+    def test_speech_began_and_turn_ended_toggle_listen_equalizer(self):
+        import asyncio
+        import time
+        from unittest.mock import patch
+        from brain import main
+
+        played: list[tuple] = []
+
+        async def fake_play(name, arg=None, ms=0):
+            played.append((name, arg, ms))
+            return True
+
+        async def noop(*args, **kwargs):
+            return None
+
+        async def run():
+            old_awake = main.awake_until
+            main.awake_until = time.time() + 60.0
+            main._listening_trick = False
+            try:
+                with patch.object(main, "play_trick", fake_play), \
+                     patch.object(main.reflex_dispatcher, "dispatch_vad_end", noop), \
+                     patch.object(main, "request_snapshot", noop):
+                    main.speech_began()
+                    await asyncio.sleep(0.01)
+                    main.turn_ended()
+                    await asyncio.sleep(0.01)
+            finally:
+                main.awake_until = old_awake
+                main._listening_trick = False
+
+        asyncio.run(run())
+        self.assertEqual(played, [("listen", None, 4000), ("stop", None, 0)])
+
+
 if __name__ == "__main__":
     unittest.main()

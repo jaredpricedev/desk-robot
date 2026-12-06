@@ -1059,17 +1059,38 @@ ABILITIES = {
 
 
 async def _broadcast_hub_state() -> None:
-    """Push active_room, timers, open tasks, presence, and live transcript to connected hub clients."""
+    """Push active_room, timers, open tasks, presence, mood, and live transcript to connected hub clients."""
     momentum = task_tracker.momentum_summary()
     await hub_registry.broadcast_state_sync({
         "timers": timer_manager.snapshot(),
         "tasks": task_tracker.snapshot(),
         "presence": presence_manager.snapshot(),
+        "mood": mood.snapshot(),
         "emotion": current_emotion,
         "last_heard": eyes.last_heard,
         "last_said": eyes.last_said,
         "completed_recent": momentum["completed_recent"],
     })
+
+
+async def _play_fast_path_trick(fp) -> None:
+    """Play a matching eye trick for deterministic Fast-Path intents (timer_start is handled by timer_manager.on_start)."""
+    intent = getattr(fp, "intent", "")
+    if intent in ("light_on", "light_dim"):
+        await play_trick("icon", "bulb")
+    elif intent == "light_off":
+        await play_trick("icon", "moon")
+    elif intent == "climate_temp":
+        await play_trick("icon", "sun")
+    elif intent == "climate_mode":
+        mode = str((getattr(fp, "data", None) or {}).get("hvac_mode", "")).lower()
+        await play_trick("icon", "cloud" if mode in ("cool", "off") else "sun")
+    elif intent == "timer_cancel":
+        await play_trick("icon", "x")
+    elif intent == "task_add":
+        await play_trick("icon", "check")
+    elif intent == "task_complete":
+        await play_trick("icon", "star")
 
 
 def _build_brain_context() -> str:
@@ -1113,7 +1134,9 @@ async def _handle_text_command(cmd_text: str, room_id: str) -> None:
     if fp is not None:
         print(f"{config.ROBOT_NAME} [web/fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
         eyes.last_said = fp.reply
+        feel("emotion:" + fp.emotion)
         await send_to_robot({"type": "emotion", "name": fp.emotion})
+        await _play_fast_path_trick(fp)
         await _broadcast_hub_state()
         await say(fp.reply)
         awake_until = time.time() + config.AWAKE_SECONDS
@@ -1698,14 +1721,26 @@ async def best_picture(since: float | None = None, wait: float = 1.0) -> bytes |
     return eyes.latest()
 
 
+_listening_trick = False
+
+
 def speech_began() -> None:
-    """You started talking (the ears' callback, on the event loop)."""
+    """You started talking (the ears' callback, on the event loop): show the equalizer bars while awake."""
+    global _listening_trick
     speech_started.set()
+    if (time.time() < awake_until and not speaking_now() and not focus.active
+            and (dancer is None or not dancer.dancing)):
+        _listening_trick = True
+        asyncio.ensure_future(play_trick("listen", ms=4000))
 
 
 def turn_ended() -> None:
-    """You stopped talking (the ears' callback, on the event loop): fire an immediate <100 ms
-    reflex frame AND take a sharp still now, while your words are turned into text."""
+    """You stopped talking (the ears' callback, on the event loop): end the equalizer, fire an immediate <100 ms
+    reflex frame, AND take a sharp still now while your words are turned into text."""
+    global _listening_trick
+    if _listening_trick:
+        _listening_trick = False
+        asyncio.ensure_future(play_trick("stop"))
     asyncio.ensure_future(reflex_dispatcher.dispatch_vad_end(hub_registry.active_room))
     asyncio.ensure_future(request_snapshot(force=True))
 
@@ -2340,7 +2375,9 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
     fp = fast_path_router.try_handle(question, room_id=active_room)
     if fp is not None:
         print(f"{config.ROBOT_NAME} [fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
+        feel("emotion:" + fp.emotion)
         await send_to_robot({"type": "emotion", "name": fp.emotion})
+        await _play_fast_path_trick(fp)
         await _broadcast_hub_state()
         await say(fp.reply)
         awake_until = time.time() + config.AWAKE_SECONDS
