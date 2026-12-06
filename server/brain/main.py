@@ -50,7 +50,17 @@ import websockets
 
 from hub import HubRegistry, PresenceManager, WakeArbitrator, extract_token, make_envelope, parse_message
 from memory import MemoryStore, Mood, events_in_words
-from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, WeatherClient, build_tool_actions
+from tools import (
+    CalendarClient,
+    HomeAssistantClient,
+    ReminderManager,
+    TOOL_SCHEMAS,
+    TaskTracker,
+    TimerManager,
+    WeatherClient,
+    WebLookupClient,
+    build_tool_actions,
+)
 from vision import GuestModeManager, IdentityRecognizer, ProactiveTriggerEngine, ShowAndTellPipeline
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
@@ -81,8 +91,10 @@ barge_in_controller = BargeInController(hub_registry)
 ha_client = HomeAssistantClient(url=config.HA_URL, token=config.HA_TOKEN)
 task_tracker = TaskTracker(config.COMPANION_DB_PATH)
 timer_manager = TimerManager(active_room_provider=lambda: hub_registry.active_room)
+reminder_manager = ReminderManager(config.COMPANION_DB_PATH, active_room_provider=lambda: hub_registry.active_room)
+calendar_client = CalendarClient()
+web_lookup_client = WebLookupClient()
 weather_client = WeatherClient()
-fast_path_router = FastPathRouter(ha_client, timer_manager, task_tracker, weather=weather_client)
 presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
 memory_store = MemoryStore(config.COMPANION_DB_PATH)
 mood = Mood(*memory_store.load_mood_state())   # his mood: things nudge it, it settles back (memory/mood.py)
@@ -92,6 +104,26 @@ guest_modes = GuestModeManager()
 show_and_tell: ShowAndTellPipeline | None = None
 active_user_name: str = config.HUMAN_NAME
 voice_backend: VoiceBackend | None = None
+
+
+def _announce_room_sync(target_room: str, message: str) -> str:
+    """Thread-safe intercom helper callable from Fast Path or LLM tool thread."""
+    if main_loop is not None and main_loop.is_running():
+        asyncio.run_coroutine_threadsafe(_announce_room(target_room, message), main_loop)
+    where = "all rooms" if target_room == "all" else target_room
+    return f"Broadcast to {where}: {message}"
+
+
+fast_path_router = FastPathRouter(
+    ha_client,
+    timer_manager,
+    task_tracker,
+    weather=weather_client,
+    reminders=reminder_manager,
+    calendar=calendar_client,
+    memory=memory_store,
+    announce_fn=_announce_room_sync,
+)
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
 MAX_GREETING = 8
 MIN_TOKEN_LEN = 16
@@ -1054,22 +1086,30 @@ ABILITIES = {
     "watch_for": _sync(watch_ability),
     # the computer abilities (computer.py) are plain functions: no event loop, nothing sent to the robot
     **{name: (lambda fn: lambda args: (fn(args), None))(fn) for name, fn in computer.ACTIONS.items()},
-    # Phase 2 smart-home, timers, weather, time, and shared task tools (same tools used by Fast Path)
+    # Smart-home, timers, reminders, calendar, memory, web search, weather, conversions, intercom & tasks
     **build_tool_actions(
         ha_client,
         timer_manager,
         task_tracker,
         weather=weather_client,
+        memory=memory_store,
+        web_lookup=web_lookup_client,
+        reminders=reminder_manager,
+        calendar=calendar_client,
+        announce_fn=_announce_room_sync,
+        user_provider=lambda: active_user_name,
         room_provider=lambda: hub_registry.active_room or config.DEFAULT_ROOM_ID,
     ),
 }
 
 
 async def _broadcast_hub_state() -> None:
-    """Push active_room, timers, open tasks, presence, mood, and live transcript to connected hub clients."""
+    """Push active_room, timers, reminders, calendar, open tasks, presence, mood, and transcript to clients."""
     momentum = task_tracker.momentum_summary()
     await hub_registry.broadcast_state_sync({
         "timers": timer_manager.snapshot(),
+        "reminders": reminder_manager.snapshot(),
+        "calendar": calendar_client.snapshot(),
         "tasks": task_tracker.snapshot(),
         "presence": presence_manager.snapshot(),
         "mood": mood.snapshot(),
@@ -1078,6 +1118,51 @@ async def _broadcast_hub_state() -> None:
         "last_said": eyes.last_said,
         "completed_recent": momentum["completed_recent"],
     })
+
+
+async def _announce_room(target_room: str, message: str) -> None:
+    """Intercom broadcast: show spell eye trick + update transcript in target room (or all rooms)."""
+    clean = " ".join(message.split()).strip()
+    if not clean:
+        return
+    short_spell = clean[:20].upper()
+    env = make_envelope(
+        "choreography",
+        target_room,
+        {"emo": "excited", "trick": "spell", "arg": short_spell, "duration_ms": 300},
+    )
+    if target_room == "all":
+        await hub_registry.broadcast(env)
+    else:
+        await hub_registry.send_to_room(target_room, env)
+    eyes.last_said = f"[{target_room}] {clean}"
+    await _broadcast_hub_state()
+
+
+async def _on_reminder_fire(item: dict, fire_room: str) -> None:
+    """Ring a due SQLite alarm or reminder in the user's current active room."""
+    global awake_until
+    label = item.get("title") or "Reminder"
+    kind = item.get("kind") or "reminder"
+    print(f"  ({kind} due: {label} -> room={fire_room})")
+    awake_until = max(awake_until, time.time() + config.AWAKE_SECONDS)
+    await wake_up()
+    await send_to_robot({"type": "emotion", "name": "excited"})
+    feel("timer_done")
+    await play_trick("spell", "ALARM!" if kind == "alarm" else label[:18].upper())
+    spoken = f"Alarm! {label}." if kind == "alarm" else f"Reminder: {label}."
+    await say(spoken)
+    await _broadcast_hub_state()
+
+
+async def reminder_loop() -> None:
+    """Check persistent SQLite alarms & reminders every 5 s."""
+    while True:
+        await asyncio.sleep(5.0)
+        try:
+            await reminder_manager.check_due()
+        except Exception as e:
+            print(f"(reminder loop error: {e})")
 
 
 async def _play_fast_path_trick(fp) -> None:
@@ -1103,6 +1188,20 @@ async def _play_fast_path_trick(fp) -> None:
         await play_trick("icon", icon)
     elif intent == "time_now":
         await play_trick("clock")
+    elif intent in ("calendar", "reminder_add"):
+        await play_trick("clock")
+    elif intent == "reminder_cancel":
+        await play_trick("icon", "x")
+    elif intent == "convert":
+        await play_trick("icon", "gear")
+    elif intent == "memory_save":
+        await play_trick("icon", "bulb")
+    elif intent == "ha_scene":
+        await play_trick("icon", "star")
+    elif intent == "ha_switch":
+        await play_trick("icon", "bolt")
+    elif intent == "ha_check":
+        await play_trick("scan")
 
 
 def _build_brain_context() -> str:
@@ -2458,6 +2557,7 @@ async def main() -> None:
     timer_manager.on_fire = _on_timer_fire
     timer_manager.on_start = lambda rec: play_trick("spell", _clock_text(rec.duration_s), 2500)   # "5:00"
     timer_manager.on_change = lambda _timers: _broadcast_hub_state()
+    reminder_manager.on_fire = _on_reminder_fire
 
     def _on_wake_grant(res) -> None:
         _sync_active_robot()
@@ -2502,6 +2602,7 @@ async def main() -> None:
         head_task = asyncio.create_task(head_loop())
         mic_task = asyncio.create_task(mic_watch())
         presence_task = asyncio.create_task(presence_loop())
+        reminder_task = asyncio.create_task(reminder_loop())
         if config.LISTEN_ON_START:
             await start_listening()
         try:
@@ -2509,6 +2610,7 @@ async def main() -> None:
         finally:
             wake_arbitrator.cancel()
             timer_manager.shutdown()
+            reminder_manager.close()
             task_tracker.close()
             memory_store.save_mood(mood.now())
             memory_store.close()
@@ -2517,6 +2619,7 @@ async def main() -> None:
             head_task.cancel()
             mic_task.cancel()
             presence_task.cancel()
+            reminder_task.cancel()
             if ears is not None:
                 stop_listening()
 

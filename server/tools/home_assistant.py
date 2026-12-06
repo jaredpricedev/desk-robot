@@ -148,3 +148,91 @@ class HomeAssistantClient:
     def add_todo_item(self, item: str, list_entity: str | None = None) -> dict[str, Any]:
         entity = list_entity or os.environ.get("HA_TODO_ENTITY", "todo.shopping_list")
         return self.call_service("todo", "add_item", {"entity_id": entity, "item": item})
+
+    def activate_scene(self, name: str) -> dict[str, Any]:
+        """Activate a Home Assistant scene (e.g. 'movie mode' -> scene.movie_mode)."""
+        raw = (name or "").strip()
+        low = raw.lower()
+        if low in self.entity_map:
+            entity_id = self.entity_map[low]
+        elif "." in low:
+            entity_id = low
+        else:
+            slug = re.sub(r"\b(?:the|my|scene|mode)\b", " ", low)
+            slug = re.sub(r"[^a-z0-9]+", "_", slug).strip("_")
+            entity_id = f"scene.{slug}" if slug else "scene.default"
+        domain = entity_id.split(".", 1)[0] if "." in entity_id else "scene"
+        return self.call_service(domain, "turn_on", {"entity_id": entity_id})
+
+    def control_switch(self, target: str, on: bool, *, domain: str = "homeassistant", default_area: str = "") -> dict[str, Any]:
+        """Toggle a switch, fan, plug, or generic Home Assistant entity/area."""
+        low = (target or "").strip().lower()
+        if low in self.entity_map:
+            payload: dict[str, Any] = {"entity_id": self.entity_map[low]}
+            dom = payload["entity_id"].split(".", 1)[0]
+        elif "." in low:
+            payload = {"entity_id": low}
+            dom = low.split(".", 1)[0]
+        else:
+            slug = re.sub(r"\b(?:the|my|smart)\b", " ", low)
+            slug = re.sub(r"[^a-z0-9]+", "_", slug).strip("_") or normalize_slug(default_area)
+            if "fan" in low:
+                dom, payload = "fan", {"entity_id": f"fan.{slug}"}
+            elif any(w in low for w in ("plug", "switch", "outlet", "coffee", "lamp")):
+                dom, payload = "switch", {"entity_id": f"switch.{slug}"}
+            else:
+                dom, payload = domain, {"area_id": slug} if slug else {"entity_id": "all"}
+        return self.call_service(dom, "turn_on" if on else "turn_off", payload)
+
+    def control_media(self, target: str, action: str) -> dict[str, Any]:
+        """Control a Home Assistant media_player (play, pause, stop, next, mute)."""
+        service_map = {
+            "play": "media_play",
+            "pause": "media_pause",
+            "stop": "media_stop",
+            "next": "media_next_track",
+            "previous": "media_previous_track",
+            "mute": "volume_mute",
+        }
+        svc = service_map.get((action or "").lower().strip())
+        if not svc:
+            return {"ok": False, "error": f"Unknown media action '{action}'."}
+        payload = self.resolve_target(target, "media_player")
+        if svc == "volume_mute":
+            payload["is_volume_muted"] = True
+        return self.call_service("media_player", svc, payload)
+
+    def check_state(self, target: str) -> dict[str, Any]:
+        """Check a Home Assistant sensor, lock, cover (garage door), or entity state."""
+        low = (target or "").strip().lower()
+        if low in self.entity_map:
+            entity_id = self.entity_map[low]
+        elif "." in low:
+            entity_id = low
+        else:
+            slug = re.sub(r"\b(?:the|my|is|status|state)\b", " ", low)
+            slug = re.sub(r"[^a-z0-9]+", "_", slug).strip("_")
+            if "garage" in low or "blinds" in low or "shade" in low:
+                entity_id = f"cover.{slug}"
+            elif "lock" in low or "front_door" in slug:
+                entity_id = f"lock.{slug}"
+            elif "door" in low or "window" in low or "motion" in low:
+                entity_id = f"binary_sensor.{slug}"
+            else:
+                entity_id = f"sensor.{slug}"
+        res = self.get_state(entity_id)
+        if not res.get("ok"):
+            return res
+        st = res.get("state") or {}
+        attrs = st.get("attributes") or {}
+        unit = attrs.get("unit_of_measurement", "")
+        friendly = attrs.get("friendly_name") or entity_id
+        val = st.get("state", "unknown")
+        return {
+            "ok": True,
+            "entity_id": entity_id,
+            "name": friendly,
+            "state": val,
+            "unit": unit,
+            "summary": f"{friendly} is {val}{(' ' + unit) if unit else ''}.",
+        }

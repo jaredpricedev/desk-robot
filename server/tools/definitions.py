@@ -7,10 +7,14 @@ import json
 from collections.abc import Callable
 from typing import Any
 
+from .calendar_ics import CalendarClient
+from .conversions import try_convert_or_math
 from .home_assistant import HomeAssistantClient
+from .reminders import ReminderManager, parse_clock_time
 from .tasks import TaskTracker
 from .timers import TimerManager, format_duration
 from .weather import WeatherClient
+from .web_lookup import WebLookupClient
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -104,6 +108,110 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_memory",
+            "description": "Save or recall persistent household memories, facts, inside jokes, or open commitments across restarts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["remember", "recall", "add_joke", "add_commitment"]},
+                    "content": {"type": "string", "description": "What to remember or search for."},
+                },
+                "required": ["action", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Look up live information on the web: sports scores, store hours, news, recipes, or current facts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What to search for."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_reminders",
+            "description": "Create, list, or cancel wall-clock alarms and scheduled reminders (e.g. 'at 4:30 pm', 'tomorrow at 7 am').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "list", "cancel"]},
+                    "title": {"type": "string", "description": "Reminder message or alarm label."},
+                    "when": {"type": "string", "description": "Clock time like 'at 4:30 pm', 'tomorrow at 7 am', or 'in 20 minutes'."},
+                    "kind": {"type": "string", "enum": ["reminder", "alarm"]},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_calendar",
+            "description": "Check today's calendar agenda, next upcoming meeting/event, or next 24h schedule.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["today", "next", "upcoming"]},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ha_control",
+            "description": "Control Home Assistant scenes (movie mode, goodnight), switches/fans/plugs, media players, or check sensor/lock/garage states.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["scene", "switch_on", "switch_off", "media", "check_state"]},
+                    "target": {"type": "string", "description": "Scene name, switch/fan/media name, or sensor/lock/garage entity."},
+                    "media_command": {"type": "string", "enum": ["play", "pause", "stop", "next", "previous", "mute"]},
+                },
+                "required": ["action", "target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "announce_room",
+            "description": "Intercom broadcast: send a short announcement to another room or all connected rooms.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_room": {"type": "string", "description": "Room name (e.g. 'kitchen', 'office') or 'all'."},
+                    "message": {"type": "string", "description": "Short announcement to broadcast."},
+                },
+                "required": ["target_room", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "convert_units",
+            "description": "Perform exact kitchen, workshop, temperature, tip, or arithmetic conversions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expression": {"type": "string", "description": "e.g. '1/3 cup to tbsp', '375 F to C', '18% tip on $64'."},
+                },
+                "required": ["expression"],
+            },
+        },
+    },
 ]
 
 
@@ -113,6 +221,12 @@ def build_tool_actions(
     tasks: TaskTracker,
     *,
     weather: WeatherClient | None = None,
+    memory: Any | None = None,
+    web_lookup: WebLookupClient | None = None,
+    reminders: ReminderManager | None = None,
+    calendar: CalendarClient | None = None,
+    announce_fn: Callable[[str, str], str] | None = None,
+    user_provider: Callable[[], str] | None = None,
     room_provider: Callable[[], str] | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], tuple]]:
     """Build RobotBrain-compatible action functions returning `(result_text, None)`."""
@@ -199,6 +313,104 @@ def build_tool_actions(
         now = datetime.datetime.now()
         return (now.strftime("It is %I:%M %p on %A, %B %d, %Y.").replace(" 0", " "), None)
 
+    def manage_memory(args: dict[str, Any]) -> tuple:
+        if memory is None:
+            return ("Memory store is not configured.", None)
+        action = str(args.get("action") or "recall").lower()
+        content = str(args.get("content") or "").strip()
+        user = user_provider() if user_provider else ""
+        if not content:
+            return ("Specify what to remember or recall.", None)
+        if action in ("remember", "add_joke", "add_commitment"):
+            kind = "inside_joke" if action == "add_joke" else "commitment" if action == "add_commitment" else "fact"
+            memory.add_memory(kind, content, user_name=user, room_id=_room(), importance=0.8)
+            return (f"Saved to memory ({kind}): {content}", None)
+        hits = memory.search_memories(content, limit=4)
+        if not hits:
+            return (f"No saved memories found matching '{content}'.", None)
+        return (" | ".join(f"[{m['kind']}] {m['content']}" for m in hits), None)
+
+    def web_search(args: dict[str, Any]) -> tuple:
+        if web_lookup is None:
+            return ("Web search is not configured.", None)
+        res = web_lookup.search(str(args.get("query") or ""))
+        return (str(res.get("answer") or res.get("error") or "No web result."), None)
+
+    def manage_reminders(args: dict[str, Any]) -> tuple:
+        if reminders is None:
+            return ("Reminders are not configured.", None)
+        action = str(args.get("action") or "list").lower()
+        title = str(args.get("title") or "").strip()
+        if action == "add":
+            when = str(args.get("when") or "").strip()
+            fire_at = parse_clock_time(when)
+            if fire_at is None:
+                return (f"Couldn't understand reminder time '{when}'. Try 'at 4:30 pm' or 'in 20 minutes'.", None)
+            kind = str(args.get("kind") or "reminder")
+            rec = reminders.add_reminder(title or kind.title(), fire_at, kind=kind, room_id=_room())
+            return (f"Set {rec['kind']} '{rec['title']}' for {rec['fire_time_str']}.", None)
+        if action == "cancel":
+            removed = reminders.cancel_reminder(title)
+            if not removed:
+                return ("No matching pending reminder or alarm to cancel.", None)
+            return (f"Cancelled {len(removed)} reminder(s).", None)
+        items = reminders.list_pending()
+        if not items:
+            return ("No upcoming alarms or reminders.", None)
+        return ("; ".join(f"{r['kind']}: {r['title']} at {r['fire_time_str']}" for r in items[:5]), None)
+
+    def get_calendar(args: dict[str, Any]) -> tuple:
+        if calendar is None or not calendar.configured:
+            return ("Calendar is not configured (set CALENDAR_ICS_URL in server/.env).", None)
+        scope = str(args.get("scope") or "today").lower()
+        if scope == "next":
+            ev = calendar.next_event()
+            if ev is None:
+                return ("No upcoming events on your calendar.", None)
+            loc = f" at {ev['location']}" if ev.get("location") else ""
+            return (f"Next up: {ev['summary']} at {ev['time_str']}{loc}.", None)
+        if scope == "upcoming":
+            evs = calendar.upcoming_events(hours=24.0, limit=5)
+            if not evs:
+                return ("Nothing on your calendar in the next 24 hours.", None)
+            return ("; ".join(f"{e['summary']} ({e['time_str']})" for e in evs), None)
+        return (calendar.format_today(), None)
+
+    def ha_control(args: dict[str, Any]) -> tuple:
+        action = str(args.get("action") or "").lower()
+        target = str(args.get("target") or "").strip()
+        if action == "scene":
+            res = ha.activate_scene(target)
+        elif action == "switch_on":
+            res = ha.control_switch(target, True, default_area=_room())
+        elif action == "switch_off":
+            res = ha.control_switch(target, False, default_area=_room())
+        elif action == "media":
+            res = ha.control_media(target, str(args.get("media_command") or "pause"))
+        elif action == "check_state":
+            res = ha.check_state(target)
+            if res.get("ok"):
+                return (res["summary"], None)
+        else:
+            res = {"ok": False, "error": f"Unknown ha_control action '{action}'."}
+        return (json.dumps(res), None)
+
+    def announce_room(args: dict[str, Any]) -> tuple:
+        target = str(args.get("target_room") or "all").strip().lower()
+        msg = str(args.get("message") or "").strip()
+        if not msg:
+            return ("Say what to announce.", None)
+        if announce_fn is not None:
+            return (announce_fn(target, msg), None)
+        return (f"Announced to {target}: {msg}", None)
+
+    def convert_units(args: dict[str, Any]) -> tuple:
+        expr = str(args.get("expression") or "").strip()
+        res = try_convert_or_math(expr)
+        if res is None:
+            return (f"Could not convert '{expr}'.", None)
+        return (res["reply"], None)
+
     return {
         "control_lights": control_lights,
         "set_climate": set_climate,
@@ -206,4 +418,11 @@ def build_tool_actions(
         "manage_tasks": manage_tasks,
         "get_weather": get_weather,
         "get_time_date": get_time_date,
+        "manage_memory": manage_memory,
+        "web_search": web_search,
+        "manage_reminders": manage_reminders,
+        "get_calendar": get_calendar,
+        "ha_control": ha_control,
+        "announce_room": announce_room,
+        "convert_units": convert_units,
     }

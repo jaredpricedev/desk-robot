@@ -11,10 +11,14 @@ from __future__ import annotations
 import datetime
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from tools.calendar_ics import CalendarClient
+from tools.conversions import try_convert_or_math
 from tools.home_assistant import HomeAssistantClient
+from tools.reminders import ReminderManager, parse_clock_time
 from tools.tasks import TaskTracker
 from tools.timers import TimerManager, format_duration
 from tools.weather import WeatherClient
@@ -128,6 +132,50 @@ _DATE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ── Alarms, Clock Reminders, Calendar, Memory, HA Extras & Intercom ──────────
+_ALARM_RE = re.compile(
+    r"^(?:please\s+)?(?:set\s+(?:an?\s+)?alarm\s+(?:for\s+)?(?P<when>.+?)|"
+    r"wake\s+me\s+up\s+(?P<when2>.+?))[.!?]*$",
+    re.IGNORECASE,
+)
+_REMINDER_AT_RE = re.compile(
+    r"^(?:please\s+)?remind\s+me\s+(?P<body>.*?\b(?:at\s+\d|tomorrow\s+at|in\s+\d+\s*(?:hour|hr|min|sec)|at\s+noon|at\s+midnight).*?)[.!?]*$",
+    re.IGNORECASE,
+)
+_REMINDER_CANCEL_RE = re.compile(
+    r"^(?:please\s+)?(?:cancel|delete|clear)\s+(?:my\s+|the\s+)?(?:(?P<query>[a-z0-9 ]+?)\s+)?(?P<kind>alarms?|reminders?)[.!?]*$",
+    re.IGNORECASE,
+)
+_CALENDAR_TODAY_RE = re.compile(
+    r"^(?:what(?:'s| is)\s+(?:on\s+)?my\s+(?:calendar|schedule|agenda)(?:\s+today)?|check\s+my\s+calendar)[?!.]*$",
+    re.IGNORECASE,
+)
+_CALENDAR_NEXT_RE = re.compile(
+    r"^(?:when(?:'s| is)\s+my\s+next\s+(?:meeting|event|appointment)|what(?:'s| is)\s+next\s+on\s+my\s+calendar)[?!.]*$",
+    re.IGNORECASE,
+)
+_REMEMBER_RE = re.compile(
+    r"^(?:please\s+)?remember\s+(?:that\s+)?(?P<fact>.{3,200})[.!?]*$",
+    re.IGNORECASE,
+)
+_HA_SCENE_RE = re.compile(
+    r"^(?:please\s+)?(?:activate|run|start|set)\s+(?:the\s+)?(?P<scene>[a-z0-9 ]+?)\s+(?:scene|mode)[.!?]*$",
+    re.IGNORECASE,
+)
+_HA_SWITCH_RE = re.compile(
+    r"^(?:please\s+)?(?:turn|switch)\s+(?P<state>on|off)\s+(?:the\s+)?(?P<target>.+?\b(?:fan|plug|switch|outlet|coffee\s*maker|heater|humidifier)\b.*?)[.!?]*$",
+    re.IGNORECASE,
+)
+_HA_CHECK_RE = re.compile(
+    r"^is\s+(?:the\s+)?(?P<target>[a-z0-9 ]+?\b(?:garage\s*door|front\s*door|back\s*door|lock|door|window|sensor)\b.*?)\s+(?:open|closed|locked|unlocked|on|off)[?!.]*$",
+    re.IGNORECASE,
+)
+_ANNOUNCE_RE = re.compile(
+    r"^(?:please\s+)?(?:announce\s+(?:to\s+(?:the\s+)?(?P<room>[a-z0-9_ ]+?)\s+(?:that\s+)?)?|broadcast\s+(?:that\s+)?)(?P<msg>.{2,160})[.!?]*$"
+    r"|^(?:please\s+)?tell\s+(?:the\s+)?(?P<room2>kitchen|office|bedroom|living\s*room|hallway|basement|garage|everyone|all\s*rooms)\s+(?:that\s+)?(?P<msg2>.{2,160})[.!?]*$",
+    re.IGNORECASE,
+)
+
 
 def parse_duration_seconds(text: str) -> float | None:
     """Parse spoken durations like '5 minutes', '1 hour 15 minutes', '30 sec', 'a minute'."""
@@ -166,11 +214,19 @@ class FastPathRouter:
         timers: TimerManager,
         tasks: TaskTracker,
         weather: WeatherClient | None = None,
+        reminders: ReminderManager | None = None,
+        calendar: CalendarClient | None = None,
+        memory: Any | None = None,
+        announce_fn: Callable[[str, str], str] | None = None,
     ) -> None:
         self.ha = ha
         self.timers = timers
         self.tasks = tasks
         self.weather = weather
+        self.reminders = reminders
+        self.calendar = calendar
+        self.memory = memory
+        self.announce_fn = announce_fn
 
     def try_handle(self, utterance: str, *, room_id: str = "default") -> FastPathResult | None:
         """Attempt deterministic handling. Returns FastPathResult or None for LLM fallback."""
@@ -183,14 +239,157 @@ class FastPathRouter:
 
         res = (
             self._try_timer(text, room_id)
+            or self._try_reminder(text, room_id)
             or self._try_weather_or_time(text)
+            or self._try_calendar(text)
+            or self._try_convert(text)
             or self._try_light(text, room_id)
+            or self._try_ha_extras(text, room_id)
             or self._try_climate(text, room_id)
+            or self._try_announce(text, room_id)
+            or self._try_memory(text, room_id)
             or self._try_tasks(text, room_id)
         )
         if res is not None:
             res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return res
+
+    # ── Conversions & Math ────────────────────────────────────────────────────
+
+    def _try_convert(self, text: str) -> FastPathResult | None:
+        conv = try_convert_or_math(text)
+        if conv is None:
+            return None
+        return FastPathResult(True, "convert", conv["reply"], "neutral", conv)
+
+    # ── Alarms & Clock-Time Reminders ─────────────────────────────────────────
+
+    def _try_reminder(self, text: str, room_id: str) -> FastPathResult | None:
+        if self.reminders is None:
+            return None
+
+        m_cancel = _REMINDER_CANCEL_RE.match(text)
+        if m_cancel:
+            q = (m_cancel.group("query") or "").strip()
+            if q.lower() in ("all", "my", "the"):
+                q = ""
+            removed = self.reminders.cancel_reminder(q)
+            if not removed:
+                return FastPathResult(True, "reminder_cancel", "There's no pending alarm or reminder to cancel.", "neutral", {"cancelled": []})
+            reply = f"Cancelled {removed[0]['title']}." if len(removed) == 1 else f"Cancelled {len(removed)} reminders."
+            return FastPathResult(True, "reminder_cancel", reply, "neutral", {"cancelled": [r["id"] for r in removed]})
+
+        m_alarm = _ALARM_RE.match(text)
+        if m_alarm:
+            when = (m_alarm.group("when") or m_alarm.group("when2") or "").strip()
+            fire_at = parse_clock_time(when)
+            if fire_at is None:
+                return None
+            rec = self.reminders.add_reminder("Alarm", fire_at, kind="alarm", room_id=room_id)
+            return FastPathResult(True, "reminder_add", f"Alarm set for {rec['fire_time_str']}.", "happy", {"reminder": rec})
+
+        m_rem = _REMINDER_AT_RE.match(text)
+        if m_rem:
+            body = m_rem.group("body")
+            fire_at = parse_clock_time(body)
+            if fire_at is None:
+                return None
+            # Strip the time expression to isolate the reminder title
+            title = re.sub(
+                r"\b(?:tomorrow\s+)?(?:at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|"
+                r"at\s+(?:noon|midnight)|in\s+\d+(?:\.\d+)?\s*(?:hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec))\b",
+                "",
+                body,
+                flags=re.IGNORECASE,
+            )
+            title = re.sub(r"^(?:to\s+)+", "", " ".join(title.split()).strip(), flags=re.IGNORECASE).strip() or "Reminder"
+            rec = self.reminders.add_reminder(title, fire_at, kind="reminder", room_id=room_id)
+            return FastPathResult(
+                True,
+                "reminder_add",
+                f"Got it. I'll remind you to {rec['title']} at {rec['fire_time_str']}.",
+                "happy",
+                {"reminder": rec},
+            )
+        return None
+
+    # ── Calendar ──────────────────────────────────────────────────────────────
+
+    def _try_calendar(self, text: str) -> FastPathResult | None:
+        if self.calendar is None:
+            return None
+        if _CALENDAR_TODAY_RE.match(text):
+            return FastPathResult(True, "calendar", self.calendar.format_today(), "neutral", {"events": self.calendar.snapshot()})
+        if _CALENDAR_NEXT_RE.match(text):
+            if not self.calendar.configured:
+                return FastPathResult(True, "calendar", self.calendar.format_today(), "neutral", {})
+            ev = self.calendar.next_event()
+            if ev is None:
+                return FastPathResult(True, "calendar", "You have no upcoming events on your calendar.", "happy", {})
+            loc = f" at {ev['location']}" if ev.get("location") else ""
+            return FastPathResult(True, "calendar", f"Next up is {ev['summary']} at {ev['time_str']}{loc}.", "neutral", {"next": ev["summary"]})
+        return None
+
+    # ── Quick Memory Capture ──────────────────────────────────────────────────
+
+    def _try_memory(self, text: str, room_id: str) -> FastPathResult | None:
+        if self.memory is None:
+            return None
+        m = _REMEMBER_RE.match(text)
+        if not m:
+            return None
+        fact = m.group("fact").strip()
+        if not fact or fact.lower().startswith("to "):
+            return None  # "remember to ..." is better as a task/reminder
+        saved = self.memory.add_memory("fact", fact, room_id=room_id, importance=0.8)
+        return FastPathResult(True, "memory_save", f"Locked in. I'll remember that {fact}.", "happy", {"memory": saved})
+
+    # ── Home Assistant Scenes, Switches & Sensor Checks ───────────────────────
+
+    def _try_ha_extras(self, text: str, room_id: str) -> FastPathResult | None:
+        m_scene = _HA_SCENE_RE.match(text)
+        if m_scene:
+            scene = m_scene.group("scene").strip()
+            res = self.ha.activate_scene(scene)
+            if res.get("ok"):
+                return FastPathResult(True, "ha_scene", f"{scene.capitalize()} mode activated.", "excited", {"ha": res})
+            return FastPathResult(True, "ha_scene", f"Home Assistant isn't set up to run {scene} mode yet.", "confused", {"ha": res})
+
+        m_sw = _HA_SWITCH_RE.match(text)
+        if m_sw:
+            on = m_sw.group("state").lower() == "on"
+            target = m_sw.group("target").strip()
+            res = self.ha.control_switch(target, on, default_area=room_id)
+            word = "on" if on else "off"
+            if res.get("ok"):
+                return FastPathResult(True, "ha_switch", f"Turned {target} {word}.", "happy", {"ha": res})
+            return FastPathResult(True, "ha_switch", f"Home Assistant didn't answer when I tried switching {target} {word}.", "confused", {"ha": res})
+
+        m_chk = _HA_CHECK_RE.match(text)
+        if m_chk:
+            target = m_chk.group("target").strip()
+            res = self.ha.check_state(target)
+            if res.get("ok"):
+                return FastPathResult(True, "ha_check", res["summary"], "neutral", {"ha": res})
+            return FastPathResult(True, "ha_check", f"Home Assistant isn't configured to check {target}.", "confused", {"ha": res})
+        return None
+
+    # ── Intercom / Room Broadcast ─────────────────────────────────────────────
+
+    def _try_announce(self, text: str, room_id: str) -> FastPathResult | None:
+        m = _ANNOUNCE_RE.match(text)
+        if not m:
+            return None
+        target = (m.group("room") or m.group("room2") or "all").strip().lower().replace(" ", "_")
+        if target in ("everyone", "all_rooms", "the_house", "house"):
+            target = "all"
+        msg = (m.group("msg") or m.group("msg2") or "").strip()
+        if not msg:
+            return None
+        if self.announce_fn is not None:
+            self.announce_fn(target, msg)
+        where = "every room" if target == "all" else f"the {target.replace('_', ' ')}"
+        return FastPathResult(True, "announce", f"Broadcast to {where}: {msg}", "happy", {"target_room": target, "message": msg})
 
     # ── Weather & Time/Date ───────────────────────────────────────────────────
 

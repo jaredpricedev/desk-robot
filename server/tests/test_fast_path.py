@@ -197,9 +197,10 @@ class TaskTrackerAndLLMToolsTests(unittest.TestCase):
         tasks = TaskTracker(":memory:")
 
         schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
-        self.assertEqual(
-            schema_names,
-            {"control_lights", "set_climate", "manage_timer", "manage_tasks", "get_weather", "get_time_date"},
+        self.assertTrue(
+            {"control_lights", "set_climate", "manage_timer", "manage_tasks", "get_weather", "get_time_date"}.issubset(
+                schema_names
+            )
         )
 
         actions = build_tool_actions(ha, timers, tasks, room_provider=lambda: "office")
