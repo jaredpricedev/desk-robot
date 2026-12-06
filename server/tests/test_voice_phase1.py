@@ -175,6 +175,16 @@ class VoiceBackendTests(unittest.TestCase):
         fb_chunks = list(rt_fallback.stream_reply("hello"))
         self.assertTrue(any(c.sentence == "Fallback sentence." for c in fb_chunks))
 
+    def test_openai_tts_24k_to_16k_resampler(self) -> None:
+        try:
+            from brain import mouth
+        except ModuleNotFoundError:
+            self.skipTest("numpy not installed in this Python env")
+        # 240 samples @ 24 kHz (10 ms) = 480 bytes -> 160 samples @ 16 kHz (10 ms) = 320 bytes
+        pcm24 = b"\x00\x10" * 240
+        pcm16 = mouth._resample_24k_to_16k(pcm24)
+        self.assertEqual(len(pcm16), 320)
+
 
 if __name__ == "__main__":
     unittest.main()

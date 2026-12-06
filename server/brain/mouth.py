@@ -39,11 +39,17 @@ from . import config
 from .stage_directions import strip_stage_directions
 
 SAMPLE_RATE = 16_000
+OPENAI_PCM_RATE = 24_000
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
+OPENAI_TTS_URL = "https://api.openai.com/v1/audio/speech"
 
 
 def fish_available() -> bool:
     return bool(config.TTS_VOICE_ID and os.environ.get("FISH_AUDIO_API_KEY"))
+
+
+def openai_tts_available() -> bool:
+    return bool(os.environ.get("OPENAI_API_KEY"))
 
 
 _MARKUP = re.compile(r"[*_`#~<>\[\]{}|\\]")
@@ -133,6 +139,51 @@ def _fish_stream(text: str) -> Iterator[bytes]:
                 carry = b""
             if chunk:
                 yield chunk
+
+
+def _resample_24k_to_16k(pcm24: bytes) -> bytes:
+    """Convert 24 kHz mono s16le PCM (OpenAI TTS) to 16 kHz mono s16le PCM."""
+    if not pcm24:
+        return b""
+    samples = np.frombuffer(pcm24, dtype=np.int16).astype(np.float32) / 32768.0
+    n_out = max(1, int(round(len(samples) * SAMPLE_RATE / OPENAI_PCM_RATE)))
+    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+    out = np.interp(x_new, x_old, samples).astype(np.float32)
+    return (np.clip(out, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+
+def _openai_stream(text: str) -> Iterator[bytes]:
+    """Raw 24 kHz PCM from OpenAI TTS, resampled on the fly to 16 kHz mono s16le."""
+    payload: dict[str, object] = {
+        "model": config.OPENAI_TTS_MODEL,
+        "voice": config.OPENAI_TTS_VOICE,
+        "input": text,
+        "response_format": "pcm",
+    }
+    if "gpt-4o" in config.OPENAI_TTS_MODEL and config.OPENAI_TTS_INSTRUCTIONS:
+        payload["instructions"] = config.OPENAI_TTS_INSTRUCTIONS
+    body = json.dumps(payload).encode()
+    headers = {
+        "Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}",
+        "Content-Type": "application/json",
+    }
+    req = urllib.request.Request(OPENAI_TTS_URL, data=body, method="POST", headers=headers)
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+        carry = b""
+        while chunk := resp.read(6144):  # 6144 bytes = 128 ms @ 24 kHz s16le (exact 3:2 ratio)
+            chunk = carry + chunk
+            rem = len(chunk) % 6  # 3 samples @ 24 kHz = 6 bytes -> 2 samples @ 16 kHz
+            if rem:
+                chunk, carry = chunk[:-rem], chunk[-rem:]
+            else:
+                carry = b""
+            if chunk:
+                yield _resample_24k_to_16k(chunk)
+        if len(carry) >= 2:
+            even = len(carry) - (len(carry) % 2)
+            yield _resample_24k_to_16k(carry[:even])
 
 
 class Biquad:
@@ -478,12 +529,24 @@ def stream(text: str, leveler: Leveler | None = None) -> Iterator[bytes]:
     try:
         chunks: Iterator[bytes] | None = None
         first = b""
-        if fish_available():
+        provider = getattr(config, "TTS_PROVIDER", "auto")
+        use_fish = provider == "fish" or (provider == "auto" and fish_available())
+        use_openai = provider == "openai" or (provider == "auto" and not use_fish and openai_tts_available())
+
+        if use_fish and fish_available():
             try:
                 chunks = _fish_stream(text)
                 first = next(chunks, b"")
             except Exception as e:  # network, auth, bad voice id... still speak
-                print(f"(fish audio failed, using the built-in voice: {e})")
+                print(f"(fish audio failed, trying fallback voice: {e})")
+                chunks = None
+                use_openai = provider == "auto" and openai_tts_available()
+        if chunks is None and use_openai and openai_tts_available():
+            try:
+                chunks = _openai_stream(plain)
+                first = next(chunks, b"")
+            except Exception as e:
+                print(f"(openai tts failed, using the built-in voice: {e})")
                 chunks = None
         if chunks is None:
             try:

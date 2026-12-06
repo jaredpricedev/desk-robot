@@ -104,8 +104,16 @@ TTS_AUTO_PRESENCE = True
 TTS_CLARITY_DB = -1.5
 TTS_AUTO_PRESENCE_MAX = 6.0
 
-# Text-to-speech. The voice comes from Fish Audio (TTS_VOICE_ID above).
-TTS_FALLBACK_VOICE = "Fred"  # built-in voice used until Fish Audio is set up: a macOS `say`
+# Text-to-speech. "auto" prefers Fish Audio (Rocky's original voice, FISH_AUDIO_API_KEY),
+# then OpenAI streaming TTS (OPENAI_API_KEY), then the computer's built-in voice.
+TTS_PROVIDER = (os.environ.get("TTS_PROVIDER") or "auto").strip().lower()
+OPENAI_TTS_MODEL = os.environ.get("OPENAI_TTS_MODEL") or "gpt-4o-mini-tts"
+OPENAI_TTS_VOICE = os.environ.get("OPENAI_TTS_VOICE") or "ash"
+OPENAI_TTS_INSTRUCTIONS = (
+    os.environ.get("OPENAI_TTS_INSTRUCTIONS")
+    or "Speak like a witty, upbeat, expressive little desk robot companion."
+)
+TTS_FALLBACK_VOICE = "Fred"  # built-in voice used until Fish Audio or OpenAI TTS is set up: a macOS `say`
                              # voice name (`say -v ?` lists them); Windows and Linux use their default
 # Loudness. Fish's level wanders from line to line, so the audio goes through
 # an automatic gain control (mouth.Leveler) that holds it near TTS_LEVEL
