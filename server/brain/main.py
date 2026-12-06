@@ -48,7 +48,9 @@ import time
 import websockets
 
 from hub import HubRegistry, PresenceManager, WakeArbitrator, extract_token, make_envelope, parse_message
+from memory import MemoryStore, MoodVector
 from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, build_tool_actions
+from vision import GuestModeManager, IdentityRecognizer, ProactiveTriggerEngine, ShowAndTellPipeline
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
 from . import computer, config, decisions, drawing, faces, mouth, personality, pictionary, settings
@@ -57,6 +59,7 @@ from . import watch as watch_mode
 from .body import Body
 from .dance import Dancer, length as dance_length
 from .fast_path import FastPathRouter
+from .stage_directions import emit_timed_choreography, parse_stage_directions
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
 from .eyes import Eyes, rotate_jpeg
@@ -79,6 +82,13 @@ task_tracker = TaskTracker(config.COMPANION_DB_PATH)
 timer_manager = TimerManager(active_room_provider=lambda: hub_registry.active_room)
 fast_path_router = FastPathRouter(ha_client, timer_manager, task_tracker)
 presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
+memory_store = MemoryStore(config.COMPANION_DB_PATH)
+mood_vector: MoodVector = memory_store.load_mood()
+recognizer = IdentityRecognizer(memory_store)
+proactive_engine = ProactiveTriggerEngine()
+guest_modes = GuestModeManager()
+show_and_tell: ShowAndTellPipeline | None = None
+active_user_name: str = config.HUMAN_NAME
 voice_backend: VoiceBackend | None = None
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
 MAX_GREETING = 8
@@ -451,6 +461,33 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                     eyes.last_heard = cmd_text
                     await _broadcast_hub_state()
                     asyncio.create_task(_handle_text_command(cmd_text, msg_room))
+                continue
+
+            if ev_type == "mute_proactive":
+                proactive_engine.mute_room(msg_room, bool(ev_payload.get("muted", True)))
+                await _broadcast_hub_state()
+                continue
+
+            if ev_type == "vision_event":
+                v_event = str(ev_payload.get("event") or "").lower().strip()
+                frame_b64 = ev_payload.get("frame_b64")
+                if v_event == "show_and_tell" and show_and_tell is not None:
+                    res = await show_and_tell.prepare(
+                        msg_room,
+                        frame_b64=frame_b64 if isinstance(frame_b64, str) else None,
+                        question=str(ev_payload.get("question") or ""),
+                        user_name=active_user_name,
+                    )
+                    if res is not None:
+                        asyncio.create_task(converse(res.prompt, interruptible=True))
+                elif v_event:
+                    asyncio.create_task(
+                        proactive_engine.handle_trigger(
+                            msg_room,
+                            v_event,
+                            handler=lambda r, t, prompt: converse(prompt, interruptible=True),
+                        )
+                    )
                 continue
 
             if ev_type == "state":
@@ -999,9 +1036,41 @@ async def _broadcast_hub_state() -> None:
     })
 
 
+def _build_brain_context() -> str:
+    """Inject persisted memory, user profile, mood vector, time-of-day mode, task momentum, and guest mode."""
+    parts = [
+        memory_store.build_context_prompt(
+            task_tracker=task_tracker,
+            active_user=active_user_name,
+            mood=mood_vector,
+        )
+    ]
+    guest_overlay = guest_modes.prompt_overlay()
+    if guest_overlay:
+        parts.append(guest_overlay)
+    return "\n\n".join(p for p in parts if p)
+
+
 async def _handle_text_command(cmd_text: str, room_id: str) -> None:
-    """Handle tap-to-talk or typed dashboard commands via Fast Path first, else LLM."""
+    """Handle tap-to-talk or typed dashboard commands via Guest Mode, Fast Path, else LLM."""
     global awake_until
+    gm = guest_modes.detect_command(cmd_text)
+    if gm is not None:
+        action, mode = gm
+        if action == "stop":
+            ended = guest_modes.stop()
+            reply = f"Wrapped up {ended.replace('_', ' ')} mode." if ended else "No party mode is running."
+            eyes.last_said = reply
+            await _broadcast_hub_state()
+            await say(reply)
+            return
+        info = guest_modes.activate(mode, room_id=room_id)
+        eyes.last_said = info["intro"]
+        await send_to_robot({"type": "emotion", "name": "excited"})
+        await _broadcast_hub_state()
+        await say(info["intro"])
+        awake_until = time.time() + config.AWAKE_SECONDS
+        return
     fp = fast_path_router.try_handle(cmd_text, room_id=room_id)
     if fp is not None:
         print(f"{config.ROBOT_NAME} [web/fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
@@ -1011,6 +1080,8 @@ async def _handle_text_command(cmd_text: str, room_id: str) -> None:
         await say(fp.reply)
         awake_until = time.time() + config.AWAKE_SECONDS
         return
+    if guest_modes.active_mode:
+        guest_modes.record_turn()
     await converse(cmd_text)
     await _broadcast_hub_state()
 
@@ -1329,11 +1400,27 @@ class SpokenReply:
             for sentence in gen:
                 if self.cancel.is_set():
                     break
+                spoken_sentence, cues = parse_stage_directions(sentence)
+                if cues:
+                    target_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+                    est_dur = max(0.3, len(spoken_sentence.split()) * 0.35)
+                    asyncio.run_coroutine_threadsafe(
+                        emit_timed_choreography(
+                            hub_registry,
+                            target_room,
+                            cues,
+                            duration_s=est_dur,
+                            cancel_event=self.cancel,
+                        ),
+                        self.loop,
+                    )
+                if not spoken_sentence:
+                    continue
                 if not self.spoken:
                     self.tl.mark("first sentence")
-                self.spoken.append(mouth.without_cues(sentence))   # the page shows his words, not voice directions
-                print(f"{config.ROBOT_NAME} [{brain.emotion}]: {sentence}")
-                self.sentences.put(sentence)
+                self.spoken.append(mouth.without_cues(spoken_sentence))   # the page shows his words, not stage tags
+                print(f"{config.ROBOT_NAME} [{brain.emotion}]: {spoken_sentence}")
+                self.sentences.put(spoken_sentence)
         except Interrupted:
             pass
         except Exception as e:  # never let a brain hiccup kill the server
@@ -2153,10 +2240,11 @@ async def main() -> None:
     print(f"companion web UI:     http://localhost:{config.LIVE_VIEW_PORT}/?mode=dashboard  |  /?mode=mirror")
     if not os.environ.get("ROBOT_TOKEN"):
         print("WARNING: ROBOT_TOKEN is not set in server/.env — the robot will be refused")
-    global tracker, brain, main_loop, perception, body, dancer, voice_backend
+    global tracker, brain, main_loop, perception, body, dancer, voice_backend, show_and_tell
     apply_settings(settings.load())
     loop = asyncio.get_running_loop()
     main_loop = loop
+    show_and_tell = ShowAndTellPipeline(capture_fn=lambda _room: best_picture(wait=1.5))
     brain = RobotBrain(
         ABILITIES, quick=computer.QUICK,
         extra_tools=lambda: computer.tools(computer.controller) + TOOL_SCHEMAS + (
@@ -2164,7 +2252,8 @@ async def main() -> None:
         # Pictionary: he never names the drawing up now, and says nothing before checking a guess (he'd guess the
         # result, or the answer)
         unsayable=lambda sentence: game.playing and pictionary.names(game.secret, sentence),
-        wordless=lambda: {"pictionary"} if game.playing else set())
+        wordless=lambda: {"pictionary"} if game.playing else set(),
+        context_provider=_build_brain_context)
     voice_backend = create_voice_backend(
         config.VOICE_BACKEND,
         brain=brain,
@@ -2222,6 +2311,8 @@ async def main() -> None:
             wake_arbitrator.cancel()
             timer_manager.shutdown()
             task_tracker.close()
+            memory_store.save_mood(mood_vector)
+            memory_store.close()
             voice_task.cancel()
             doze_task.cancel()
             head_task.cancel()

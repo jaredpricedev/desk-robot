@@ -220,7 +220,8 @@ class RobotBrain:
     def __init__(self, actions: dict[str, Action] | None = None,
                  extra_tools: Callable[[], list[dict]] | None = None, quick: set[str] | None = None,
                  unsayable: Callable[[str], bool] | None = None,
-                 wordless: Callable[[], set[str]] | None = None) -> None:
+                 wordless: Callable[[], set[str]] | None = None,
+                 context_provider: Callable[[], str] | None = None) -> None:
         """unsayable(sentence): True drops that sentence (a game's answer). wordless(): abilities whose lead-in isn't
         said right now (a Pictionary guess: he doesn't know yet if it's right). While there are any, his words wait
         until the reply is written, to see whether one of them comes after."""
@@ -236,6 +237,7 @@ class RobotBrain:
         self.quick = quick or set()
         self.unsayable = unsayable or (lambda sentence: False)
         self.wordless = wordless or set
+        self.context_provider = context_provider
         self.emotion = "neutral"        # emotion of the reply in progress
         self._inflight: tuple[int, dict] | None = None  # (index, user message) being answered
 
@@ -334,10 +336,15 @@ class RobotBrain:
         for _ in range(5):
             if cancelled.is_set():
                 raise Interrupted()
+            sys_prompt = personality.SYSTEM_PROMPT
+            if self.context_provider is not None:
+                extra_ctx = self.context_provider()
+                if extra_ctx:
+                    sys_prompt = f"{sys_prompt}\n\n{extra_ctx}"
             stream = self.client.chat.completions.create(
                 model=config.MODEL,
                 max_tokens=500,  # backstop; the sentence limit does the real work (abilities' arguments need room)
-                messages=[{"role": "system", "content": personality.SYSTEM_PROMPT}, *self.history],
+                messages=[{"role": "system", "content": sys_prompt}, *self.history],
                 tools=[*TOOLS, *self.extra_tools()] if self.actions else openai.NOT_GIVEN,
                 stream=True,
                 extra_body=self._extra,

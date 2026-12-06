@@ -36,6 +36,7 @@ import certifi
 import numpy as np
 
 from . import config
+from .stage_directions import strip_stage_directions
 
 SAMPLE_RATE = 16_000
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
@@ -56,15 +57,16 @@ _CUE = re.compile(r"\[[^\[\]]{1,60}\]|</?(?:" + "|".join(_PAIRED) + r")>", re.IG
 
 def without_cues(text: str) -> str:
     """The words alone, for showing what he said (and for a voice that would read the cues out)."""
+    text = strip_stage_directions(text)
     if not config.TTS_ACTING:
         return text
     return re.sub(r"\s+", " ", _CUE.sub(" ", text)).strip()
 
 
 def clean_for_acting(text: str) -> str:
-    """clean_for_tts for a voice that performs cues: keeps the [directions] and paired tags, drops other markup.
-    Each sentence is its own request, so a tag the model opened in one sentence and closed in the next is closed
-    (or reopened) inside each."""
+    """clean_for_tts for a voice that performs cues: keeps the [directions] and paired tags, drops other markup
+    and strips Phase 4 robot stage-direction tags so they are never spoken aloud."""
+    text = strip_stage_directions(text)
     keep: list[str] = []
 
     def stash(m: re.Match) -> str:
@@ -86,8 +88,9 @@ def clean_for_acting(text: str) -> str:
 
 
 def clean_for_tts(text: str) -> str:
-    """What the voice model gets: plain spoken words. Markdown marks, emoji
-    and runs of punctuation tend to make generated speech do odd things."""
+    """What the voice model gets: plain spoken words. Inline stage directions, markdown marks,
+    emoji and runs of punctuation are stripped so generated speech never reads tags aloud."""
+    text = strip_stage_directions(text)
     text = _EMOJI.sub("", _MARKUP.sub("", text))
     text = re.sub(r"([!?.,])\1+", r"\1", text)      # "!!!" -> "!"
     text = re.sub(r"\.{2,}", ".", text)              # "..." -> "."
