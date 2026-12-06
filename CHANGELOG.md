@@ -22,6 +22,11 @@ Software and firmware 0.5.0:
   one as he starts talking.
 - The dashboard has an Eye tricks card, the firmware a `trick` serial
   command, and http://localhost:8767/web/tricks.html shows every trick.
+- His mood moves now. His replies, what you say to him (thanks, or "shut
+  up"), waves, finished tasks and focus mode nudge his energy, curiosity,
+  sass and strictness about focus, and it settles back over time, his
+  energy following the time of day. It colors how he talks, how often his
+  eyes react and how much his head sways, and the dashboard shows it.
 - Rocky's face is just eyes now: no mouth. They stretch a little with his
   voice instead.
 

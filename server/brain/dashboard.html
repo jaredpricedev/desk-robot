@@ -85,6 +85,7 @@
             -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
   .vitals li { position: relative; display: flex; flex-direction: column; gap: 2px; min-width: 84px; padding: 10px 16px 10px 28px; }
   .vitals li + li { border-left: 1px solid var(--line); }
+  #moodv { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .vitals li::before { content: ""; position: absolute; left: 13px; top: 15px; width: 6px; height: 6px; border-radius: 50%; background: var(--line-strong); }
   .vitals li:has(.v.good)::before, .vitals li:has(.v.on)::before { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
   .vitals li:has(.v.warn)::before { background: var(--astro); box-shadow: 0 0 8px var(--astro); }
@@ -562,6 +563,7 @@
       <li><span class="k">Camera</span><span class="v" id="fps">—</span></li>
       <li><span class="k">Hull</span><span class="v" id="temp">—</span></li>
       <li><span class="k">Ears</span><span class="v" id="mic">—</span></li>
+      <li><span class="k">Mood</span><span class="v" id="moodv">—</span></li>
     </ul>
     <div class="server" id="serverbox" hidden>
       <span class="pill" id="serverpill" role="status">server —</span>
@@ -1771,6 +1773,11 @@ const FaceKit = (() => {
     // the header: his face as it is now, and a word on what he's up to
     const doing = !linked ? "not connected" : s.speaking ? "talking" : s.thinking ? "thinking" : s.hearing ? "listening to you" : s.awake ? "awake" : "asleep";
     $("mood").textContent = linked && s.awake && s.emotion ? `${s.emotion} · ${doing}` : doing;
+    if (s.mood) {   // memory/mood.py: what he's like right now, and the numbers behind it
+      const m = s.mood, pct = (v) => Math.round(v * 100);
+      $("moodv").textContent = m.words && m.words.length ? m.words.join(", ") : "even";
+      $("moodv").title = `energy ${pct(m.energy)} · curiosity ${pct(m.curiosity)} · sass ${pct(m.sass)} · focus ${pct(m.focus_strictness)}` + (m.last ? ` · last: ${m.last.replace("emotion:", "")}` : "");
+    }
     $("bezel").className = "bezel" + (s.speaking ? " speaking" : !linked || !s.awake ? " dozing" : "");
     mirrorFace(s);
     if (s.emotions && s.emotions.join() !== EMOTIONS.join()) faceButtons(s.emotions);

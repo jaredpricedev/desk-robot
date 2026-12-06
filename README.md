@@ -620,6 +620,38 @@ screen, on a mock OLED, and at its real size. The robot's code is
 `firmware/src/eye_tricks.cpp`; the web's is `web/face.js`. They draw the same
 pixels, so change both together. It needs firmware 0.5.0 or later.
 
+### His mood
+
+Under his emotions, which change with every reply, Rocky has a mood that
+moves more slowly: energy, curiosity, sass and how strict he is about focus.
+What happens nudges it:
+
+- **His own replies:** excited ones lift his energy, sad and sleepy ones lower
+  it, curious ones make him more curious, and angry or skeptical ones make him
+  sassier.
+- **What you say:** talking to him or waking him lifts his energy a little.
+  "Thanks" or "good job" cheers him up and softens him, and "shut up" or
+  "you're useless" makes him sassy.
+- **What you do:** a wave, finishing a task, or a timer going off lifts his
+  energy. Getting caught on your phone in focus mode makes him stricter and
+  sassier about focus.
+
+Left alone, his mood settles back by half every 40 minutes. His energy settles
+toward the time of day: low before dawn, highest mid-morning, a dip after
+lunch, winding down in the evening. That includes time the brain was off, so
+he wakes up in the morning in a morning mood.
+
+The mood shows up in three places:
+
+- **How he talks:** it's given to the model in a few words, like "upbeat, a
+  bit cheeky". It changes his tone, never the facts.
+- **His eyes:** he plays eye reactions more often when he has energy.
+- **His head:** it sways more and faster while he talks when he has energy.
+
+The dashboard's status strip shows his mood; hover over it for the numbers.
+It's saved with his memory in `server/data/companion.db`. To change what moves his mood and
+how much, edit `EVENTS` and `ENERGY_BY_HOUR` in `server/memory/mood.py`.
+
 ## Make it your own
 
 Everything below is a dashboard setting or a one-file edit. None of it

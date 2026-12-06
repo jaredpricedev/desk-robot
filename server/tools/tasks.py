@@ -21,6 +21,7 @@ class TaskTracker:
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self.on_complete = None   # called with the task's dict when one is done (main.py: his mood)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -104,7 +105,7 @@ class TaskTracker:
                 (match["id"], match["title"], match["list_name"], now, room_id or match["room_id"]),
             )
             self._conn.commit()
-            return {
+            done = {
                 "id": int(match["id"]),
                 "list_name": match["list_name"],
                 "title": match["title"],
@@ -113,6 +114,9 @@ class TaskTracker:
                 "completed_at": now,
                 "room_id": room_id or match["room_id"],
             }
+        if self.on_complete is not None:
+            self.on_complete(done)
+        return done
 
     def list_tasks(self, *, list_name: str | None = None, include_done: bool = False) -> list[dict[str, Any]]:
         clauses: list[str] = []

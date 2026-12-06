@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .mood import MoodVector, contextual_mode
+from .mood import MoodVector, contextual_mode, describe
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -259,18 +259,22 @@ class MemoryStore:
     # ── Dynamic Mood Vector persistence ──────────────────────────────────────
 
     def load_mood(self) -> MoodVector:
+        return self.load_mood_state()[0]
+
+    def load_mood_state(self) -> tuple[MoodVector, float | None]:
+        """The saved mood and when it was saved (None: never)."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT energy, curiosity, sass, focus_strictness FROM mood_state WHERE id = 1"
+                "SELECT energy, curiosity, sass, focus_strictness, updated_at FROM mood_state WHERE id = 1"
             ).fetchone()
         if row is None:
-            return MoodVector()
+            return MoodVector(), None
         return MoodVector(
             energy=float(row["energy"]),
             curiosity=float(row["curiosity"]),
             sass=float(row["sass"]),
             focus_strictness=float(row["focus_strictness"]),
-        )
+        ), float(row["updated_at"])
 
     def save_mood(self, mood: MoodVector) -> None:
         now = time.time()
@@ -306,10 +310,7 @@ class MemoryStore:
         lines = [
             f"[Companion Context — {ctx.label} ({ctx.mode})]",
             f"Mode guidance: {ctx.guidance}",
-            (
-                f"Mood vector: energy={mv.energy:.2f}, curiosity={mv.curiosity:.2f}, "
-                f"sass={mv.sass:.2f}, focus_strictness={mv.focus_strictness:.2f}"
-            ),
+            describe(mv),
         ]
 
         if active_user:

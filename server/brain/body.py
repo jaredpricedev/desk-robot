@@ -73,6 +73,7 @@ class Body:
         self._sent: tuple[float, float] | None = None   # the last pose we sent (None: the head is at rest)
         self._moved_at = 0.0
         self._looked = False                 # a look turned the head this turn: keep still until he's done talking
+        self.energy = 0.6                    # his mood's energy (0..1, main.py): livelier sway when high
 
     # ── what main.py calls ──────────────────────────────────────────────────
 
@@ -203,6 +204,8 @@ class Body:
         if not await self._go(*posture) or style is None:
             return
         size, pace = style
+        size *= 0.7 + 0.55 * self.energy     # 0.6 (his usual): as STYLE says; tired, smaller and slower
+        pace *= 1.3 - 0.5 * self.energy
         drift = 0.0
         while self.talking:
             await asyncio.sleep(max(SWAY_REST, random.uniform(*SWAY_EVERY) * pace))
