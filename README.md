@@ -795,6 +795,18 @@ edges, an upper lid and a cheek, plus where the eyes look and which
 flourishes play. The robot keeps the pack in flash. To share a pack with
 everyone, put it in `server/faces/` and open a pull request.
 
+An emotion can have up to four looks: its main one and up to three
+**variants**, so happy isn't the same happy every time. Each time he shows
+an emotion he picks one of its looks, never the one it had last time, and
+the robot and the web faces show the same one. Rocky's own pack has three
+looks for every emotion. For happy, that's a crescent "^ ^" smile, a bright
+open one, and squeezed cheeks; for sad, droopy eyes looking down, big
+watery puppy eyes, and a drooping slant. In the Faces tab, click an emotion
+to see its looks. In your own packs, **Add a look**, change it with the
+sliders, or remove it. In the JSON, a variant lists only what's different
+from the emotion's main look. Over USB serial, `emo happy 2` shows happy's
+third look (0 is the main one).
+
 Each pack's `mouth` is `talk` (a mouth only while he talks), `always`, or
 `never`. Rocky's own face, Default, is `never`: just eyes, and they stretch a
 little with his voice instead.
@@ -802,7 +814,10 @@ little with his voice instead.
 The emotion list lives in `server/brain/faces.py` and the firmware's
 `face.cpp`; the model chooses from it on every reply. The dashboard's
 preview is a copy of the firmware's drawing code (in `dashboard.html`), so
-change both together.
+change both together. The robot and the web face also carry a copy of
+Rocky's pack for before the brain sends one: `kRockyPack` in `face.cpp` and
+`ROCKY_PACK` in `web/face.js`. Change them with `server/faces/rocky.json`
+(`server/tests/test_faces.py` checks they match).
 
 ### Change the body
 

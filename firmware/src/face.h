@@ -74,6 +74,9 @@ struct EmotionLook {
   uint16_t fx = 0;
 };
 
+// Looks an emotion can have: its main one and up to kMaxLooks - 1 variants (server/brain/faces.py MAX_VARIANTS).
+constexpr int kMaxLooks = 4;
+
 struct FacePack {
   char name[32] = "Rocky";
   float gap = 16;           // between the eyes
@@ -82,8 +85,14 @@ struct FacePack {
   bool outline = false;     // eyes drawn as outlines instead of solid
   bool glint = true;        // a pupil in each eye (dark, with a highlight) that looks around on its own
   uint8_t mouth = 0;        // 0 = only while talking, 1 = always (a resting smile), 2 = never
-  EmotionLook looks[static_cast<int>(Emotion::COUNT)];
+  EmotionLook looks[static_cast<int>(Emotion::COUNT)];     // each emotion's main look
+  EmotionLook variants[static_cast<int>(Emotion::COUNT)][kMaxLooks - 1];   // its other looks, so it isn't the
+  uint8_t variantCount[static_cast<int>(Emotion::COUNT)] = {0};             // same every time
   EyeShape asleep;          // the shut eyes while sleeping
+
+  int lookCount(int e) const { return 1 + variantCount[e]; }
+  // Look v of emotion e: 0 = the main one.
+  const EmotionLook& look(int e, int v) const { return v > 0 && v <= variantCount[e] ? variants[e][v - 1] : looks[e]; }
 };
 
 class Face {
@@ -92,8 +101,11 @@ class Face {
 
   // Starts the display and loads the face pack saved in flash (Rocky's own if none).
   void begin();
-  void setEmotion(Emotion e);
+  // variant: which of the emotion's looks (0 = its main one); < 0 = one at random, not the one it had last time (or
+  // the look it has now, if it's the emotion already showing).
+  void setEmotion(Emotion e, int variant = -1);
   Emotion emotion() const { return emotion_; }
+  int variant() const { return variant_; }
   void blink();
 
   // Asleep: eyes shut, breathing, Z's. Overrides the emotion while on.
@@ -116,7 +128,7 @@ class Face {
   bool applyPackJson(const char* json, bool save = true);
   const char* packName() const { return pack_.name; }
   // Testing: hold `e` settled and still (no blinks, glances or flourishes), to compare with the dashboard preview.
-  void setStill(bool on, Emotion e = Emotion::Neutral);
+  void setStill(bool on, Emotion e = Emotion::Neutral, int variant = 0);
 
   // Eye tricks (eye_tricks.h): name, its text / object / number, and how long to hold it (0 = its own length,
   // < 0 = until stopTrick). False if there's no such trick or the face is asleep.
@@ -144,6 +156,9 @@ class Face {
 
   bool sleepLook() const { return asleep_ && !roaming_; }        // eyes shut, breathing, Z's
   Emotion shown() const { return roaming_ ? Emotion::Neutral : emotion_; }
+  const EmotionLook& lookNow() const {
+    return pack_.look(static_cast<int>(shown()), shown() == emotion_ ? variant_ : 0);
+  }
   void stepAnimation(uint32_t nowMs);
   void render();
   void drawEye(const EyeShape& e, float cx, float cy, int inner, float hScale);
@@ -164,6 +179,8 @@ class Face {
   U8G2& u8g2_;
   FacePack pack_;
   Emotion emotion_ = Emotion::Neutral;
+  uint8_t variant_ = 0;                                         // which of its looks
+  uint8_t lastLook_[static_cast<int>(Emotion::COUNT)] = {0};    // the look each emotion had last time
   EyeShape curL_, curR_;
   uint32_t emotionSinceMs_ = 0;
   bool still_ = false;

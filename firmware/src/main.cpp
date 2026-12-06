@@ -143,7 +143,7 @@ void drawAssemblyScreen() {
 
 void printHelp() {
   Serial.println(F("desk-robot commands:"));
-  Serial.println(F("  emo <name>   neutral|happy|sad|angry|surprised|sleepy|thinking|curious|skeptical|excited|love|confused"));
+  Serial.println(F("  emo <name> [look]  neutral|happy|sad|angry|surprised|sleepy|thinking|curious|skeptical|excited|love|confused (look: 0 = main)"));
   Serial.println(F("  face         face pack in use | face still <emotion> | face live | face pack <json>"));
   Serial.println(F("  pan <deg>    turn head, -95 (left)..95 (right), 0 = center"));
   Serial.println(F("  tilt <deg>   nod head, -85 (down)..85 (up), 0 = level"));
@@ -194,31 +194,41 @@ static void runCommand(String line) {
   if (cmd == "help") {
     printHelp();
   } else if (cmd == "emo") {
+    // emo <name> [look]: look = which of its looks (0 = the main one); without it, one at random
     Emotion e;
-    if (emotionFromName(arg.c_str(), e)) {
-      face.setEmotion(e);
-      Serial.printf("emotion: %s\n", emotionName(e));
+    int sp = arg.indexOf(' ');
+    String name = sp < 0 ? arg : arg.substring(0, sp);
+    int look = sp < 0 ? -1 : arg.substring(sp + 1).toInt();
+    if (emotionFromName(name.c_str(), e)) {
+      face.setEmotion(e, look);
+      Serial.printf("emotion: %s (look %d)\n", emotionName(e), face.variant());
     } else {
       Serial.print(F("unknown emotion — try:"));
       for (int i = 0; i < static_cast<int>(Emotion::COUNT); ++i) Serial.printf(" %s", emotionName(static_cast<Emotion>(i)));
       Serial.println();
     }
   } else if (cmd == "face") {
-    // face | face still <emotion> | face live | face pack <json>
+    // face | face still <emotion> [look] | face live | face pack <json>
     if (arg.startsWith("still")) {
       Emotion e = Emotion::Neutral;
       String name = arg.substring(5);
       name.trim();
+      int look = 0;
+      int sp = name.indexOf(' ');
+      if (sp > 0) {
+        look = name.substring(sp + 1).toInt();
+        name = name.substring(0, sp);
+      }
       if (name.length() && !emotionFromName(name.c_str(), e)) {
-        Serial.println(F("face still <emotion>"));
+        Serial.println(F("face still <emotion> [look]"));
         return;
       }
       if (screen != Screen::Face) {
         screen = Screen::Face;
         home.restoreDisplay();
       }
-      face.setStill(true, e);
-      Serial.printf("face: still %s\n", emotionName(e));
+      face.setStill(true, e, look);
+      Serial.printf("face: still %s (look %d)\n", emotionName(e), face.variant());
     } else if (arg == "live") {
       face.setStill(false);
       Serial.println(F("face: live"));
@@ -868,7 +878,7 @@ void setup() {
     }
     Emotion e;
     const char* emo = p["emo"] | "thinking";
-    if (emotionFromName(emo, e)) face.setEmotion(e);
+    if (emotionFromName(emo, e)) face.setEmotion(e, p["v"] | -1);
     if (!assemblyMode && !p["tilt"].isNull()) {
       tiltNeck.setTargetEased(p["tilt"].as<float>(), 260);
     }
@@ -884,7 +894,7 @@ void setup() {
     const char* emo = p["emo"] | "";
     if (emo[0]) {
       Emotion e;
-      if (emotionFromName(emo, e)) face.setEmotion(e);
+      if (emotionFromName(emo, e)) face.setEmotion(e, p["v"] | -1);   // v: which of its looks (the brain picks)
     }
     const char* trick = p["trick"] | "";   // an eye trick: {"trick":"spell","arg":"HI","ms":0}
     if (trick[0]) {

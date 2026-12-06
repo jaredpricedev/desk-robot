@@ -33,6 +33,7 @@ class ReflexDispatcher:
         emo: str | None = None,
         tilt: float | None = None,
         sfx: str | None = None,
+        v: int | None = None,
     ) -> tuple[dict[str, Any], float]:
         """Emit a `reflex` frame to the target (or active) room immediately.
 
@@ -46,13 +47,16 @@ class ReflexDispatcher:
             "tilt": self.default.tilt if tilt is None else tilt,
             "sfx": self.default.sfx if sfx is None else sfx,
         }
+        if v is not None:
+            payload["v"] = int(v)   # which of the emotion's looks (the brain picks; faces.py variants)
         envelope = make_envelope("reflex", target_room, payload)
 
         clients = self.registry.room_clients(target_room)
         for client in clients:
             await client.send_json(envelope)
             if client.legacy:
-                await client.send_json({"type": "emotion", "name": payload["emo"]})
+                await client.send_json({"type": "emotion", "name": payload["emo"],
+                                        **({"v": payload["v"]} if "v" in payload else {})})
                 if isinstance(payload["tilt"], (int, float)):
                     await client.send_json({"type": "tilt", "deg": payload["tilt"]})
 

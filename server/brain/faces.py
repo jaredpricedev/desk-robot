@@ -12,7 +12,8 @@ same way.
       "glint": true, "mouth": "talk",       pupils that look around; mouth: talk | always | never
       "asleep": {eye},                      the shut eyes while sleeping
       "emotions": {
-        "happy": {eye, "right": {eye}, "fx": ["blush"], "gaze": [0, 0], "pop": 0.12, "smile": 0},
+        "happy": {eye, "right": {eye}, "fx": ["blush"], "gaze": [0, 0], "pop": 0.12, "smile": 0,
+                  "variants": [{"cheek": 22, "fx": []}, ...]},
         ...
       }
     }
@@ -21,6 +22,11 @@ An eye is any of: w h (size), rt rb (corner rounding, top / bottom), st sb (edge
 inner corner in, - the outer), lid (upper lid droop), cheek (lower lid push-up, a happy crescent), dx dy (offset,
 + = outward / down). "right" changes the right eye only (as you look at the screen); without it both eyes match.
 Anything left out takes the default. Standard library only (the launcher imports it).
+
+"variants" are other looks for the same emotion (up to MAX_VARIANTS), so happy isn't the same happy every time. Each
+lists only what's different from the emotion's main look: anything it lists replaces the main look's value ("right"
+and "fx" whole: "right": {} makes both eyes match again, "fx": [] turns the flourishes off). Each time the emotion
+is shown, the brain picks one of its looks (main.py, variant_for), never the one it showed last time.
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ EYE_KEYS = {  # key: (default, min, max)
     "st": (0, -30, 30), "sb": (0, -30, 30), "lid": (0, 0, 40), "cheek": (0, 0, 40),
     "dx": (0, -30, 30), "dy": (0, -30, 30),
 }
+MAX_VARIANTS = 3   # besides the main look; firmware/src/face.h kMaxLooks is one more
 _ID = re.compile(r"^(custom/)?[a-z0-9][a-z0-9-]{0,39}$")
 
 
@@ -100,27 +107,58 @@ def clean(pack) -> dict:
     for name, e in emos.items():
         if name not in EMOTIONS:
             raise ValueError(f"unknown emotion: {name}")
-        if not isinstance(e, dict):
-            raise ValueError(f"{name} must be an object")
-        c = _eye(e, name)
-        if e.get("right") is not None:
-            c["right"] = _eye(e["right"], f"{name}.right")
+        c = _look(e, name, variant=False)
+        variants = e.get("variants") or []
+        if not isinstance(variants, list):
+            raise ValueError(f"{name}.variants must be a list")
+        if len(variants) > MAX_VARIANTS:
+            raise ValueError(f"{name}: at most {MAX_VARIANTS} variants")
+        if variants:
+            c["variants"] = [_look(v, f"{name}.variants[{i}]", variant=True) for i, v in enumerate(variants)]
+        out["emotions"][name] = c
+    return out
+
+
+def _look(e, name: str, variant: bool) -> dict:
+    """One look: an emotion's main one, or one of its variants (where a listed "right" or "fx", even empty, counts)."""
+    if not isinstance(e, dict):
+        raise ValueError(f"{name} must be an object")
+    c = _eye(e, name)
+    if e.get("right") is not None:
+        r = _eye(e["right"], f"{name}.right")
+        if r or variant:
+            c["right"] = r
+    if "fx" in e:
         fx = e.get("fx") or []
         if not isinstance(fx, list) or any(f not in FX for f in fx):
             raise ValueError(f"{name}.fx: pick from {', '.join(FX)}")
-        if fx:
+        if fx or variant:
             c["fx"] = list(dict.fromkeys(fx))
-        if "gaze" in e:
-            g = e["gaze"]
-            if not (isinstance(g, list) and len(g) == 2):
-                raise ValueError(f"{name}.gaze must be [x, y]")
-            c["gaze"] = [_num(g[0], -20, 20, f"{name}.gaze"), _num(g[1], -20, 20, f"{name}.gaze")]
-        if "pop" in e:
-            c["pop"] = _num(e["pop"], 0, 0.6, f"{name}.pop")
-        if "smile" in e:
-            c["smile"] = _num(e["smile"], -6, 6, f"{name}.smile")
-        out["emotions"][name] = c
-    return out
+    if "gaze" in e:
+        g = e["gaze"]
+        if not (isinstance(g, list) and len(g) == 2):
+            raise ValueError(f"{name}.gaze must be [x, y]")
+        c["gaze"] = [_num(g[0], -20, 20, f"{name}.gaze"), _num(g[1], -20, 20, f"{name}.gaze")]
+    if "pop" in e:
+        c["pop"] = _num(e["pop"], 0, 0.6, f"{name}.pop")
+    if "smile" in e:
+        c["smile"] = _num(e["smile"], -6, 6, f"{name}.smile")
+    return c
+
+
+def look_count(pack: dict, emotion: str) -> int:
+    """How many looks the pack has for an emotion: its main one and its variants."""
+    e = (pack.get("emotions") or {}).get(emotion) or {}
+    return 1 + len(e.get("variants") or [])
+
+
+def variant_look(pack: dict, emotion: str, v: int) -> dict:
+    """Look v of an emotion (0 = the main one) as one flat entry, the way the drawing code merges it."""
+    e = dict((pack.get("emotions") or {}).get(emotion) or {})
+    variants = e.pop("variants", None) or []
+    if 1 <= v <= len(variants):
+        e.update(variants[v - 1])
+    return e
 
 
 def _path(pack_id: str) -> Path:

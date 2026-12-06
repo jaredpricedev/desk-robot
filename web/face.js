@@ -515,24 +515,21 @@
 
   // ── face packs (server/faces/*.json) ─────────────────────────────────────────────────────────────────────────────
 
-  const ROCKY_PACK = {
-    name: "Rocky", gap: 16, y: 0, cyclops: false, outline: false, glint: true, mouth: "never",
-    asleep: { w: 30, h: 3, rt: 1, rb: 1 },
-    emotions: {
-      neutral: { w: 34, h: 34, rt: 12, rb: 12 },
-      happy: { w: 36, h: 36, rt: 12, rb: 12, cheek: 16, fx: ["blush"] },
-      sad: { w: 32, h: 26, rt: 10, rb: 10, st: -9, lid: 4, fx: ["tear"] },
-      angry: { w: 34, h: 24, rt: 8, rb: 8, st: 10, fx: ["steam", "shake"] },
-      surprised: { w: 38, h: 44, rt: 19, rb: 19, fx: ["pop"], pop: 0.3 },
-      sleepy: { w: 34, h: 26, rt: 10, rb: 10, lid: 14 },
-      thinking: { w: 30, h: 30, rt: 11, rb: 11, lid: 5, fx: ["dots"], gaze: [7, -5] },
-      curious: { w: 30, h: 30, rt: 11, rb: 11, right: { w: 38, h: 40, rt: 15, rb: 15, dy: -2 }, gaze: [-5, -3], pop: 0.15 },
-      skeptical: { w: 34, h: 38, rt: 13, rb: 12, st: -3, right: { w: 34, h: 34, rt: 12, rb: 12, lid: 17 }, gaze: [4, 0] },
-      excited: { w: 38, h: 40, rt: 16, rb: 16, cheek: 10, fx: ["sparkle", "bounce"], pop: 0.25 },
-      love: { w: 36, h: 34, rt: 14, rb: 14, cheek: 12, fx: ["hearts", "blush"], pop: 0.2 },
-      confused: { w: 32, h: 36, rt: 13, rb: 12, st: -5, right: { w: 28, h: 24, rt: 10, rb: 10, st: 4, dy: 4 }, fx: ["question", "wobble"] },
-    },
-  };
+  const ROCKY_PACK = {"name": "Default", "gap": 16, "y": 0, "cyclops": false, "outline": false, "glint": true, "mouth": "never", "asleep": {"w": 30, "h": 3, "rt": 1, "rb": 1}, "emotions": {
+    "neutral": {"w": 34, "h": 34, "rt": 12, "rb": 12, "variants": [{"w": 32, "h": 32, "rt": 16, "rb": 16}, {"w": 36, "h": 30, "rt": 11, "rb": 11, "lid": 3}]},
+    "happy": {"w": 36, "h": 36, "rt": 12, "rb": 12, "cheek": 16, "fx": ["blush"], "variants": [{"w": 38, "h": 34, "rt": 16, "rb": 12, "cheek": 24}, {"w": 36, "h": 38, "rt": 15, "rb": 15, "cheek": 8, "gaze": [0, -2]}]},
+    "sad": {"w": 32, "h": 26, "rt": 10, "rb": 10, "st": -9, "lid": 4, "fx": ["tear"], "variants": [{"w": 30, "h": 22, "rt": 9, "rb": 9, "st": -12, "lid": 6, "dy": 3, "gaze": [0, 4]}, {"w": 36, "h": 36, "rt": 14, "rb": 16, "st": -12, "lid": 2, "gaze": [0, 3]}]},
+    "angry": {"w": 34, "h": 24, "rt": 8, "rb": 8, "st": 10, "fx": ["steam", "shake"], "variants": [{"w": 36, "h": 18, "rt": 6, "rb": 6, "st": 12, "fx": ["steam"]}, {"w": 32, "h": 26, "rt": 8, "rb": 10, "st": 14, "cheek": 6, "fx": ["shake"]}]},
+    "surprised": {"w": 38, "h": 44, "rt": 19, "rb": 19, "fx": ["pop"], "pop": 0.3, "variants": [{"w": 30, "h": 48, "rt": 15, "rb": 15}, {"w": 34, "h": 40, "rt": 17, "rb": 17, "right": {"w": 40, "h": 48, "rt": 20, "rb": 20, "dy": -2}}]},
+    "sleepy": {"w": 34, "h": 26, "rt": 10, "rb": 10, "lid": 14, "variants": [{"w": 34, "h": 24, "rt": 10, "rb": 10, "lid": 16, "dy": 3, "gaze": [0, 3]}, {"w": 34, "h": 26, "rt": 10, "rb": 10, "lid": 11, "right": {"lid": 18}}]},
+    "thinking": {"w": 30, "h": 30, "rt": 11, "rb": 11, "lid": 5, "fx": ["dots"], "gaze": [7, -5], "variants": [{"right": {"lid": 9}, "gaze": [-7, -5]}, {"w": 34, "h": 20, "rt": 8, "rb": 8, "st": 4, "lid": 0, "gaze": [0, -2]}]},
+    "curious": {"w": 30, "h": 30, "rt": 11, "rb": 11, "right": {"w": 38, "h": 40, "rt": 15, "rb": 15, "dy": -2}, "gaze": [-5, -3], "pop": 0.15, "variants": [{"w": 38, "h": 40, "rt": 15, "rb": 15, "dy": -2, "right": {"w": 30, "h": 30, "rt": 11, "rb": 11, "dy": 0}, "gaze": [5, -3]}, {"w": 36, "h": 40, "rt": 16, "rb": 16, "right": {}, "gaze": [0, -4], "pop": 0.2}]},
+    "skeptical": {"w": 34, "h": 38, "rt": 13, "rb": 12, "st": -3, "right": {"w": 34, "h": 34, "rt": 12, "rb": 12, "lid": 17}, "gaze": [4, 0], "variants": [{"w": 34, "h": 34, "rt": 12, "rb": 12, "st": 0, "lid": 17, "right": {"w": 34, "h": 38, "rt": 13, "rb": 12, "st": -3, "lid": 0}, "gaze": [-4, 0]}, {"w": 36, "h": 20, "rt": 7, "rb": 7, "st": 0, "right": {}, "gaze": [6, 0]}]},
+    "excited": {"w": 38, "h": 40, "rt": 16, "rb": 16, "cheek": 10, "fx": ["sparkle", "bounce"], "pop": 0.25, "variants": [{"w": 40, "h": 44, "rt": 20, "rb": 20, "cheek": 0}, {"w": 38, "h": 36, "rt": 16, "rb": 12, "cheek": 20}]},
+    "love": {"w": 36, "h": 34, "rt": 14, "rb": 14, "cheek": 12, "fx": ["hearts", "blush"], "pop": 0.2, "variants": [{"w": 36, "h": 30, "rt": 13, "rb": 13, "lid": 8, "cheek": 8, "gaze": [0, -3]}, {"w": 40, "h": 36, "rt": 18, "rb": 12, "cheek": 20, "fx": ["hearts"], "gaze": [0, -3]}]},
+    "confused": {"w": 32, "h": 36, "rt": 13, "rb": 12, "st": -5, "right": {"w": 28, "h": 24, "rt": 10, "rb": 10, "st": 4, "dy": 4}, "fx": ["question", "wobble"], "variants": [{"w": 28, "h": 24, "rt": 10, "rb": 10, "st": 4, "dy": 4, "right": {"w": 32, "h": 36, "rt": 13, "rb": 12, "st": -5, "dy": 0}}, {"w": 32, "h": 30, "rt": 12, "rb": 12, "st": 6, "dy": -2, "right": {"h": 26, "st": -6, "dy": 3}, "fx": ["question"]}]}
+  }};   // server/faces/rocky.json (test_faces.py checks they match)
+  const MAX_VARIANTS = 3;   // looks besides the main one (face.h kMaxLooks - 1)
   const EYE_KEYS = { w: [34, 4, 120], h: [34, 2, 64], rt: [12, 0, 32], rb: [12, 0, 32], st: [0, -30, 30], sb: [0, -30, 30],
     lid: [0, 0, 40], cheek: [0, 0, 40], dx: [0, -30, 30], dy: [0, -30, 30] };
 
@@ -544,7 +541,20 @@
   }
   const plainEye = () => readEye(null, { w: 34, h: 34, rt: 12, rb: 12, st: 0, sb: 0, lid: 0, cheek: 0, dx: 0, dy: 0 });
 
-  // As face.cpp applyPackJson: anything left out stays as Rocky's; a listed emotion starts from the plain eye.
+  // One of an emotion's looks (face.cpp readLook): its main one (v null), or a variant, which lists only what it
+  // changes ("right" and "fx" whole).
+  function readLook(e, v) {
+    const pick = (k) => (v && v[k] != null ? v[k] : e[k]);
+    const l = readEye(v, readEye(e, plainEye()));
+    const gaze = pick("gaze") || [0, 0];
+    return {
+      l, r: readEye(pick("right"), l), pop: clamp(pick("pop") ?? 0.12, 0, 0.6), smile: clamp(pick("smile") ?? 0, -6, 6),
+      gx: clamp(gaze[0] ?? 0, -20, 20), gy: clamp(gaze[1] ?? 0, -20, 20), fx: pick("fx") || [],
+    };
+  }
+
+  // As face.cpp applyPackJson: anything left out stays as Rocky's; a listed emotion starts from the plain eye. Each
+  // emotion has a list of looks: its main one, then its variants.
   function parsePack(json, base) {
     const p = {
       name: json.name || "unnamed", gap: clamp(json.gap ?? 16, 0, 60), y: clamp(json.y ?? 0, -20, 20),
@@ -554,12 +564,8 @@
     };
     for (const name of EMOTIONS) {
       const e = (json.emotions || {})[name];
-      if (!e) { p.looks[name] = base ? base.looks[name] : { l: plainEye(), r: plainEye(), gx: 0, gy: 0, pop: 0.12, smile: 0, fx: [] }; continue; }
-      const l = readEye(e, plainEye());
-      p.looks[name] = {
-        l, r: readEye(e.right, l), pop: clamp(e.pop ?? 0.12, 0, 0.6), smile: clamp(e.smile ?? 0, -6, 6),
-        gx: clamp((e.gaze || [0, 0])[0], -20, 20), gy: clamp((e.gaze || [0, 0])[1], -20, 20), fx: e.fx || [],
-      };
+      if (!e) { p.looks[name] = base ? base.looks[name] : [{ l: plainEye(), r: plainEye(), gx: 0, gy: 0, pop: 0.12, smile: 0, fx: [] }]; continue; }
+      p.looks[name] = [readLook(e, null)].concat((Array.isArray(e.variants) ? e.variants : []).slice(0, MAX_VARIANTS).map((v) => readLook(e, v)));
     }
     return p;
   }
@@ -1027,7 +1033,9 @@
       this.level = -1;                        // sound level for the listen trick (-1 = none)
       this.pan = 0; this.tilt = 0; this.targetPan = 0; this.targetTilt = 0;
 
-      const look = this.pack.looks.neutral;
+      this.variant = 0;                       // which of the emotion's looks
+      this.lastLook = {};                     // the look each emotion had last time
+      const look = this.pack.looks.neutral[0];
       this.curL = cloneEye(look.l);
       this.curR = cloneEye(look.r);
       this.smile = 0;
@@ -1055,10 +1063,19 @@
     setPixelMode(on) { this.pixel = !!on; }
     setPack(json) { try { this.pack = parsePack(json, DEFAULT_PACK); } catch (_) { this.pack = DEFAULT_PACK; } this.setEmotion(this.emotion, true); }
 
-    setEmotion(name, force) {
+    // v: which of the emotion's looks (0 = its main one; the brain picks); none = one at random, not the one it had
+    // last time (or the look it has now, if it's the emotion already showing). As face.cpp setEmotion.
+    setEmotion(name, force, v) {
       const key = String(name || "neutral").toLowerCase();
-      if (!this.pack.looks[key]) return;
-      const now = performance.now();
+      const looks = this.pack.looks[key];
+      if (!looks) return;
+      const now = performance.now(), n = looks.length;
+      let pick;
+      if (typeof v === "number" && v >= 0) pick = Math.floor(v) % n;
+      else if (key === this.emotion) pick = this.variant < n ? this.variant : 0;
+      else if (n > 1) { pick = Math.floor(Math.random() * (n - 1)); if (pick >= (this.lastLook[key] || 0)) pick++; }
+      else pick = 0;
+      if (key === this.emotion && pick !== this.variant) this.pop = 0.6;   // a new look, same emotion: a smaller spring
       if (key !== this.emotion || force) {
         this.pop = 1;
         this.emotionSince = now;
@@ -1068,9 +1085,13 @@
         this.nextHeart = now + 200;
       }
       this.emotion = key;
-      const look = this.pack.looks[key];
+      this.variant = pick;
+      this.lastLook[key] = pick;
+      const look = looks[pick];
       this.gazeTX = look.gx; this.gazeTY = look.gy;
     }
+
+    get look() { const looks = this.pack.looks[this.emotion]; return looks[this.variant] || looks[0]; }
 
     setAsleep(on) {
       on = !!on;
@@ -1095,7 +1116,7 @@
 
     applyChoreography(payload) {
       if (!payload || typeof payload !== "object") return;
-      if (payload.emo) this.setEmotion(payload.emo);
+      if (payload.emo) this.setEmotion(payload.emo, false, payload.v);
       if (typeof payload.asleep === "boolean") this.setAsleep(payload.asleep);
       this.setPose(payload.pan, payload.tilt);
       if (payload.trick === "stop") this.stopTrick(false);
@@ -1162,7 +1183,7 @@
       this.pan = lerp(this.pan, this.targetPan, 1 - Math.exp(-8 * dt));
       this.tilt = lerp(this.tilt, this.targetTilt, 1 - Math.exp(-8 * dt));
 
-      const look = this.pack.looks[this.emotion];
+      const look = this.look;
       const sleep = this.sleepLook;
       const f = sleep ? 0.12 : 0.25;
       morphEye(this.curL, sleep ? this.pack.asleep : look.l, ap(f));
@@ -1265,7 +1286,7 @@
 
     // Where the eyes are this frame, and their pupils (face.cpp render / drawEye).
     home(now) {
-      const pack = this.pack, look = pack.looks[this.emotion], fx = look.fx, sleep = this.sleepLook;
+      const pack = this.pack, look = this.look, fx = look.fx, sleep = this.sleepLook;
       const frame = now / 33.3;
       const lively = !sleep && !this.trick;
       let bob = sleep ? Math.sin(this.breath) * 2 : -this.mouth * 2;
@@ -1321,7 +1342,7 @@
     // The normal face: eyes, pupils and the emotion's flourishes (face.cpp render, drawFlourishes, drawZeds).
     faceScene(now, hm) {
       const sc = new Scene();
-      const pack = this.pack, look = pack.looks[this.emotion], fx = look.fx;
+      const pack = this.pack, look = this.look, fx = look.fx;
       const frame = Math.floor(now / 33.3);
       const eyes = hm.cyclops ? [eyeT(hm.L)] : [eyeT(hm.L), eyeT(hm.R)];
       paintEyes(sc, eyes);

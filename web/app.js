@@ -184,7 +184,7 @@
           document.body.classList.toggle("room-asleep", mine.asleep);
         }
       }
-      if (payload.emotion) face.setEmotion(payload.emotion);
+      if (payload.emotion) face.setEmotion(payload.emotion, false, payload.variant);
       if (typeof payload.completed_recent === "number") state.completedRecent = payload.completed_recent;
       if (payload.last_heard && payload.last_heard !== state.lastHeard) {
         state.lastHeard = payload.last_heard;

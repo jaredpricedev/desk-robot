@@ -250,6 +250,8 @@ void Link::handleMessage(const char* json) {
     return;  // consumed by web clients; ESP32 ignores quietly
   } else if (!strcmp(type, "emotion")) {
     cmd = String("emo ") + (doc["name"] | "neutral");
+    int v = doc["v"] | -1;   // which of the emotion's looks (the brain picks one; none: the robot does)
+    if (v >= 0) cmd += String(" ") + v;
   } else if (!strcmp(type, "pan") || !strcmp(type, "tilt")) {
     cmd = String(type) + " " + String(doc["deg"] | 0.0f, 1);
   } else if (!strcmp(type, "speak_begin")) {
