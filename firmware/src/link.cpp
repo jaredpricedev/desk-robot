@@ -256,6 +256,13 @@ void Link::handleMessage(const char* json) {
     cmd = String("speak_begin ") + String(doc["bytes"] | 0);
   } else if (!strcmp(type, "speak_end")) {
     cmd = type;
+  } else if (!strcmp(type, "trick")) {
+    // {"type":"trick","name":"spell","arg":"HELLO","ms":0}: an eye trick (eye_tricks.h); name "stop" ends one
+    cmd = String("trick ") + (doc["name"] | "");
+    int32_t ms = doc["ms"] | 0;
+    if (ms) cmd += String(" ms=") + ms;
+    const char* arg = doc["arg"] | "";
+    if (arg[0]) cmd += String(" ") + arg;
   } else if (!strcmp(type, "mouth")) {
     cmd = String("mouth ") + String(doc["level"] | -1.0f, 3);
   } else if (!strcmp(type, "volume")) {

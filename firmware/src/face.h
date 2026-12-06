@@ -3,12 +3,18 @@
 #include <Arduino.h>
 #include <U8g2lib.h>
 
+#include "eye_tricks.h"
+
 // Expressive two-eye face for a 128x64 mono OLED, drawn from a face pack.
 //
 // A pack gives every emotion a shape for each eye (size, corner rounding, slanted edges, eyelids, cheeks) and a
 // set of flourishes (blush, tears, hearts, "?"...). The face morphs smoothly from one shape to the next and adds
 // life on top: blinks, glances, pupils that look around, a mouth that moves with the speaker's audio, and a sleep
 // state with slow breathing and floating Z's.
+//
+// On top of that the eyes do tricks no real eyes can (eye_tricks.h): melt into words and objects, merge into one eye,
+// roll, stack, drip, peek in from the edge... The brain asks for one, and now and then, when nothing's going on, the
+// face does a small one by itself.
 //
 // Packs come from the brain (server/faces/*.json, picked in the dashboard) and are kept in flash. Every pixel is
 // worked out with plain arithmetic (no library shapes or fonts), the same way the dashboard's preview
@@ -112,6 +118,16 @@ class Face {
   // Testing: hold `e` settled and still (no blinks, glances or flourishes), to compare with the dashboard preview.
   void setStill(bool on, Emotion e = Emotion::Neutral);
 
+  // Eye tricks (eye_tricks.h): name, its text / object / number, and how long to hold it (0 = its own length,
+  // < 0 = until stopTrick). False if there's no such trick or the face is asleep.
+  bool playTrick(const char* name, const char* arg = nullptr, int32_t ms = 0);
+  void stopTrick(bool now = false);
+  const char* trickPlaying();   // "" when none
+  // Small tricks by itself now and then when idle and neutral (on by default).
+  void setIdleTricks(bool on) { idleTricks_ = on; }
+  // A sound level 0..1 for the listen trick (the mic while someone talks); < 0 = none.
+  void setSoundLevel(float level) { soundLevel_ = level; }
+
   // Call every frame: advances animation, then renders.
   void update(uint32_t nowMs);
 
@@ -131,6 +147,9 @@ class Face {
   void stepAnimation(uint32_t nowMs);
   void render();
   void drawEye(const EyeShape& e, float cx, float cy, int inner, float hScale);
+  // Where the eyes are this frame (as render draws them), for the tricks.
+  void trickHome(tricks::Home& home);
+  void renderTrick(uint32_t nowMs);
   void drawMouth(int cx, int cy, int eyeBottom);
   void drawFlourishes(float leftOuter, float rightOuter, int eyeTop, int eyeBottom);
   void drawZeds();
@@ -192,6 +211,12 @@ class Face {
   float mouthLevel_ = 0.0f;
   float mouth_ = 0.0f;          // eased openness 0..1
   float smile_ = 0.0f;          // eased resting-mouth curve
+
+  // Tricks.
+  tricks::EyeTricks tricks_;
+  bool idleTricks_ = true;
+  uint32_t nextIdleTrickMs_ = 0;
+  float soundLevel_ = -1.0f;
 
   bool idle_ = true;
   uint32_t lastFrameMs_ = 0;

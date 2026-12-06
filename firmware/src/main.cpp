@@ -154,6 +154,7 @@ void printHelp() {
   Serial.println(F("  motion pan|tilt <speed> <accel>  tune head motion live (deg/s, deg/s^2; the brain sends it too)"));
   Serial.println(F("  raw pan|tilt <deg>  calibration move to any head angle the servo can reach, ignoring the limits (watch it!)"));
   Serial.println(F("  blink        blink now"));
+  Serial.println(F("  trick [<name> [ms=<n>] [arg]] | trick stop  eye tricks: trick spell HELLO, trick icon sun moon, trick orbit"));
   Serial.println(F("  draw test|off  a test picture in place of the face for 5 s (as the brain's drawings), or the face back"));
   Serial.println(F("  sleep on|off eyes shut, breathing, Z's"));
   Serial.println(F("  demo on|off  wake up and cycle through the faces on his own"));
@@ -272,6 +273,32 @@ static void runCommand(String line) {
     Serial.println(F("head -> center"));
   } else if (cmd == "blink") {
     face.blink();
+  } else if (cmd == "trick") {
+    // trick: list them | trick <name> [ms=<n>] [arg] | trick stop
+    if (arg.isEmpty()) {
+      Serial.print(F("tricks:"));
+      for (int i = 0; i < tricks::EyeTricks::count(); ++i) Serial.printf(" %s", tricks::EyeTricks::name(i));
+      Serial.print(F("\nobjects (icon / pupils):"));
+      for (int i = 0; i < tricks::EyeTricks::iconCount(); ++i) Serial.printf(" %s", tricks::EyeTricks::iconName(i));
+      Serial.printf("\nplaying: %s\n", face.trickPlaying()[0] ? face.trickPlaying() : "none");
+    } else if (arg == "stop") {
+      face.stopTrick();
+      Serial.println(F("trick: stop"));
+    } else {
+      int sp = arg.indexOf(' ');
+      String name = sp < 0 ? arg : arg.substring(0, sp);
+      String rest = sp < 0 ? String() : arg.substring(sp + 1);
+      rest.trim();
+      int32_t ms = 0;
+      if (rest.startsWith("ms=")) {
+        int sp2 = rest.indexOf(' ');
+        ms = rest.substring(3, sp2 < 0 ? rest.length() : sp2).toInt();
+        rest = sp2 < 0 ? String() : rest.substring(sp2 + 1);
+        rest.trim();
+      }
+      if (face.playTrick(name.c_str(), rest.c_str(), ms)) Serial.printf("trick: %s %s\n", name.c_str(), rest.c_str());
+      else Serial.printf("trick: can't do \"%s\" (unknown, or asleep: `trick` lists them)\n", name.c_str());
+    }
   } else if (cmd == "sleep") {
     bool on = arg == "on";
     face.setAsleep(on);
@@ -858,6 +885,11 @@ void setup() {
     if (emo[0]) {
       Emotion e;
       if (emotionFromName(emo, e)) face.setEmotion(e);
+    }
+    const char* trick = p["trick"] | "";   // an eye trick: {"trick":"spell","arg":"HI","ms":0}
+    if (trick[0]) {
+      if (!strcmp(trick, "stop")) face.stopTrick();
+      else face.playTrick(trick, p["arg"] | "", p["ms"] | 0);
     }
     uint32_t dur = p["duration_ms"] | SERVO_DEFAULT_EASE_MS;
     if (!assemblyMode) {

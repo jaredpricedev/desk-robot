@@ -7,7 +7,7 @@
   "cyclops": false,
   "outline": false,
   "glint": true,
-  "mouth": "talk",
+  "mouth": "never",
   "asleep": {
     "w": 30,
     "h": 3,

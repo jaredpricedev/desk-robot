@@ -626,6 +626,15 @@
           <div class="faces plain" id="faces"></div>
         </div>
         <div class="card">
+          <h2 class="label"><span>Eye tricks</span><span class="sub">things real eyes can't do</span></h2>
+          <div class="faces plain" id="tricks"></div>
+          <form class="row" id="spellform" style="margin-top: 10px">
+            <label for="spelltext" class="visually-hidden">A word for his eyes to spell</label>
+            <input type="text" id="spelltext" placeholder="A word for his eyes…" maxlength="40" autocomplete="off">
+            <button type="submit">Spell it</button>
+          </form>
+        </div>
+        <div class="card">
           <h2 class="label"><span>Talk</span></h2>
           <form class="row" id="sayform">
             <label for="saytext" class="visually-hidden">Words for <span data-robot-name>{name}</span></label>
@@ -1310,11 +1319,12 @@ const FaceKit = (() => {
       if (lively && look.fx.has("bounce")) bob -= Math.abs(Math.sin(this.frame * 0.18)) * 3;
       const sway = (lively && look.fx.has("wobble")) ? Math.sin(this.frame * 0.08) * 3 : 0;
       let cy = H / 2 + P.y + this.gazeY + bob;
-      if (this.talking) cy -= 2;
+      if (this.talking && P.mouth !== 2) cy -= 2;   // room for the mouth
       const gx = this.gazeX + this.jitter + sway;
       let hScale = 1 + this.pop * look.pop;
       hScale *= 1 - this.squint * 0.4;
       if (this.asleep) hScale += this.twitch * 2.5;
+      else if (P.mouth === 2) hScale *= 1 + this.mouth * 0.12;   // no mouth: the eyes swell with the voice
       let leftOuter, rightOuter;
       if (P.cyclops) {
         const cx = W / 2 + gx;
@@ -1528,6 +1538,22 @@ const FaceKit = (() => {
   }
   faceButtons(EMOTIONS);
   loadLivePack();
+  // Eye tricks (brain/eye_tricks.py): what each button plays, with its argument.
+  for (const [label, name, arg] of [
+    ["idea", "icon", "bulb"], ["love", "pupils", "heart"], ["stars", "icon", "star"], ["sun & moon", "icon", "sun moon"],
+    ["3 2 1", "count", "3"], ["clock", "clock"], ["orbit", "orbit"], ["swap", "swap"], ["peek", "peek"],
+    ["bounce", "bounce"], ["merge", "merge"], ["roll", "roll"], ["stack", "stack"], ["melt", "melt"], ["scan", "scan"],
+    ["loading", "loading"], ["listen", "listen"], ["glitch", "glitch"], ["stop", "stop"],
+  ]) {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = label;
+    b.onclick = () => act("trick", arg ? { name, arg } : { name });
+    $("tricks").appendChild(b);
+  }
+  $("spellform").onsubmit = ev => {
+    ev.preventDefault();
+    const text = $("spelltext").value.trim();
+    if (text) act("trick", { name: "spell", arg: text });
+  };
   // the face as status says it is right now
   function mirrorFace(s) {
     const sim = live.avatar; if (!sim) return;

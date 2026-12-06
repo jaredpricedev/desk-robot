@@ -69,10 +69,12 @@ class TimerManager:
         *,
         on_fire: Callable[[TimerRecord, str], Awaitable[None] | None] | None = None,
         on_change: Callable[[list[dict[str, Any]]], Awaitable[None] | None] | None = None,
+        on_start: Callable[[TimerRecord], Awaitable[None] | None] | None = None,
         active_room_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self.on_fire = on_fire
         self.on_change = on_change
+        self.on_start = on_start
         self.active_room_provider = active_room_provider
         self._seq = itertools.count(1)
         self._timers: dict[str, TimerRecord] = {}
@@ -102,7 +104,18 @@ class TimerManager:
         self._timers[tid] = rec
         self._schedule(rec)
         self._notify_change()
+        self._notify_start(rec)
         return rec
+
+    def _notify_start(self, rec: TimerRecord) -> None:
+        if self.on_start is None:
+            return
+        maybe = self.on_start(rec)
+        if asyncio.iscoroutine(maybe):
+            try:
+                asyncio.get_running_loop().create_task(maybe)
+            except RuntimeError:
+                maybe.close()   # no loop running (tests): nothing to show it on
 
     def _schedule(self, rec: TimerRecord) -> None:
         try:

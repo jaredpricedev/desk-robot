@@ -2,6 +2,7 @@
 
 Parses and strips tags such as:
     [emo:happy] [nod] [shake] [tilt:-15] [pan:20] [sfx:chirp] [pause:300]
+    [spell:HI] [icon:bulb] [pupils:heart] [trick:orbit]   (eye tricks, brain/eye_tricks.py)
 before text reaches TTS, and schedules timed `choreography` envelopes synced
 with audio playback.
 """
@@ -15,12 +16,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from brain import eye_tricks
 from brain.faces import EMOTIONS
 from hub.protocol import make_envelope
 from hub.registry import HubRegistry
 
 _STAGE_TAG_RE = re.compile(
-    r"\[\s*(?P<cmd>emo|emotion|tilt|pan|sfx|nod|shake|pause)(?:\s*:\s*(?P<val>[^\[\]]+))?\s*\]",
+    r"\[\s*(?P<cmd>emo|emotion|tilt|pan|sfx|nod|shake|pause|trick|spell|icon|pupils)(?:\s*:\s*(?P<val>[^\[\]]*))?\s*\]",
     re.IGNORECASE,
 )
 
@@ -86,6 +88,8 @@ def parse_stage_directions(text: str) -> tuple[str, list[StageCue]]:
             clean_sfx = re.sub(r"[^a-zA-Z0-9_-]", "", val)
             if clean_sfx:
                 payload = {"sfx": clean_sfx, "duration_ms": 200}
+        elif cmd in ("trick", "spell", "icon", "pupils"):
+            payload = eye_tricks.parse_tag(cmd, val)
         elif cmd == "pause":
             try:
                 ms = int(_clamp(float(val), 50.0, 2000.0))

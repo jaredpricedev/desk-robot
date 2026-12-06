@@ -188,6 +188,8 @@ CANCEL_MIN_SPEECH = 0.3
 DEBUG_SAVE_UTTERANCE = ""  # set to "debug/last_utterance.wav" to keep the last thing heard, for mic tuning
 AWAKE_SECONDS = 60.0     # after "hey Rocky" he stays awake; each thing you say
                          # resets this clock, and when it runs out he dozes off
+EYE_TRICKS = True        # his eyes do tricks (brain/eye_tricks.py): words, objects, a spinner while he thinks...
+TRICK_THINKING_AFTER_S = 1.4   # a slow answer: his eyes become a spinner if he hasn't started talking by then
 _NAME = ROBOT_NAME.lower()
 SLEEP_PHRASES = [        # any of these puts him to sleep until the next "hey <name>"
     f"{_NAME} sleep",

@@ -83,6 +83,7 @@ void rockyPack(FacePack& p) {
   L[(int)E::Confused] = both(eye(32, 36, 13, 12, -5), FX_QUESTION | FX_WOBBLE);
   L[(int)E::Confused].r = eye(28, 24, 10, 10, 4, 0, 0, 0, 0, 4);
   p.asleep = eye(30, 3, 1, 1);
+  p.mouth = 2;   // eyes only: they swell with his voice instead
 }
 
 void readEye(JsonObjectConst o, EyeShape& e) {
@@ -177,6 +178,7 @@ bool Face::applyPackJson(const char* json, bool save) {
 void Face::setStill(bool on, Emotion e) {
   still_ = on;
   if (!on) return;
+  tricks_.stop(millis(), true);
   asleep_ = false;
   setEmotion(e);
   const EmotionLook& look = pack_.looks[static_cast<int>(e)];
@@ -226,6 +228,7 @@ void Face::begin() {
   nextBlinkMs_ = millis() + 3000;
   nextSaccadeMs_ = millis() + 1500;
   nextSquintMs_ = millis() + 9000;
+  nextIdleTrickMs_ = millis() + random(20000, 40000);
 }
 
 void Face::setEmotion(Emotion e) {
@@ -252,6 +255,7 @@ void Face::setAsleep(bool on) {
   if (on == asleep_) return;
   asleep_ = on;
   if (on) {
+    tricks_.stop(millis(), true);
     for (Zed& z : zeds_) z.alive = false;
     nextZedMs_ = millis() + 800;
     nextTwitchMs_ = millis() + random(5000, 9000);
@@ -375,6 +379,16 @@ void Face::stepAnimation(uint32_t nowMs) {
     if (nowMs >= nextSquintMs_ && emotion_ == Emotion::Neutral) {
       squint_ = 1.0f;
       nextSquintMs_ = nowMs + random(8000, 16000);
+    }
+    // Inner life: a small trick now and then, when nothing else is going on.
+    if (idleTricks_ && !roaming_ && nowMs >= nextIdleTrickMs_) {
+      if (!tricks_.active(nowMs) && !talking_ && emotion_ == Emotion::Neutral) {
+        static const char* const kIdle[][2] = {{"swap", ""}, {"orbit", ""}, {"peek", ""}, {"roll", ""}, {"merge", ""},
+                                               {"stack", ""}, {"pupils", "star"}, {"bounce", ""}, {"melt", ""}};
+        const auto& pick = kIdle[random(sizeof(kIdle) / sizeof(kIdle[0]))];
+        tricks_.start(pick[0], pick[1], 0, nowMs);
+      }
+      nextIdleTrickMs_ = nowMs + random(45000, 110000);
     }
   }
 
@@ -505,26 +519,67 @@ bool inEye(const Geo& g, float x, float y) {
   }
   return true;
 }
-}  // namespace
 
-void Face::drawEye(const EyeShape& e, float cx, float cy, int inner, float hScale) {
-  float w = e.w, h = e.h * hScale * (1.0f - blinkAmount_);
-  if (h < 2) h = 2;
+// The pupil (packs with glint): a disc in the middle of the part of the eye that shows, so lids and cheeks cover it
+// like real ones, moved toward where the pupils look (px, py: -1..1) by as much room as there is.
+struct PupilAt {
+  float r, pcx, pcy, vcx, vcy, roomX, roomY;
+  int hx, hy;   // the highlight's top left (2x2), if r >= 4
+};
+bool findPupil(const Geo& g, int x0, int x1, int y0, int y1, float px, float py, PupilAt& out) {
+  out.r = constrain(g.w * 0.14f, 3.0f, 6.0f);   // ~10 px across on a 34 px eye
+  int top = -1, bot = -1;
+  for (int y = y0; y < y1; ++y) {
+    if (inEye(g, g.cx, y + 0.5f)) {
+      if (top < 0) top = y;
+      bot = y;
+    }
+  }
+  if (top < 0) return false;
+  out.vcy = (top + bot + 1) * 0.5f;
+  int left = -1, right = -1;
+  for (int x = x0; x < x1; ++x) {
+    if (inEye(g, x + 0.5f, out.vcy)) {
+      if (left < 0) left = x;
+      right = x;
+    }
+  }
+  if (left < 0) return false;
+  out.vcx = (left + right + 1) * 0.5f;
+  out.roomX = fmaxf(0, (right - left + 1) * 0.5f - out.r - 2.0f);
+  out.roomY = fmaxf(0, (bot - top + 1) * 0.5f - out.r - 1.5f);
+  out.pcx = out.vcx + px * out.roomX;
+  out.pcy = out.vcy + py * out.roomY;
+  out.hx = static_cast<int>(floorf(out.pcx - out.r * 0.5f));
+  out.hy = static_cast<int>(floorf(out.pcy - out.r * 0.55f));
+  return true;
+}
+
+// The eye drawEye would draw, worked out once.
+Geo eyeGeo(const EyeShape& e, float cx, float cy, int inner, float h) {
   Geo g;
   g.cx = cx - inner * e.dx;
   float ecy = cy + e.dy;
-  g.w = w;
-  g.left = g.cx - w * 0.5f;
-  g.right = g.cx + w * 0.5f;
+  g.w = e.w;
+  g.left = g.cx - e.w * 0.5f;
+  g.right = g.cx + e.w * 0.5f;
   g.top = ecy - h * 0.5f;
   g.bot = ecy + h * 0.5f;
-  g.rt = fmaxf(0, fminf(e.rt, fminf(w, h) * 0.5f));
-  g.rb = fmaxf(0, fminf(e.rb, fminf(w, h) * 0.5f));
+  g.rt = fmaxf(0, fminf(e.rt, fminf(e.w, h) * 0.5f));
+  g.rb = fmaxf(0, fminf(e.rb, fminf(e.w, h) * 0.5f));
   g.st = e.st;
   g.sb = e.sb;
   g.lid = e.lid;
   g.cheek = e.cheek;
   g.inner = inner;
+  return g;
+}
+}  // namespace
+
+void Face::drawEye(const EyeShape& e, float cx, float cy, int inner, float hScale) {
+  float h = e.h * hScale * (1.0f - blinkAmount_);
+  if (h < 2) h = 2;
+  Geo g = eyeGeo(e, cx, cy, inner, h);
   int x0 = static_cast<int>(floorf(g.left)), x1 = static_cast<int>(ceilf(g.right));
   int y0 = static_cast<int>(floorf(g.top)), y1 = static_cast<int>(ceilf(g.bot));
   for (int y = y0; y < y1; ++y) {
@@ -539,28 +594,10 @@ void Face::drawEye(const EyeShape& e, float cx, float cy, int inner, float hScal
   // Pupil: a dark disc (lit in outline packs) with a small highlight, somewhere in the part of the eye that shows,
   // so lids and cheeks cover it like real ones. It also leans the way the whole eye is glancing.
   if (pack_.glint && h > 12 && !sleepLook()) {
-    float r = constrain(g.w * 0.14f, 3.0f, 6.0f);   // ~10 px across on a 34 px eye
-    int top = -1, bot = -1;
-    for (int y = y0; y < y1; ++y) {
-      if (inEye(g, g.cx, y + 0.5f)) {
-        if (top < 0) top = y;
-        bot = y;
-      }
-    }
-    if (top < 0) return;
-    float vcy = (top + bot + 1) * 0.5f;
-    int left = -1, right = -1;
-    for (int x = x0; x < x1; ++x) {
-      if (inEye(g, x + 0.5f, vcy)) {
-        if (left < 0) left = x;
-        right = x;
-      }
-    }
-    if (left < 0) return;
-    float vcx = (left + right + 1) * 0.5f;
-    float roomX = fmaxf(0, (right - left + 1) * 0.5f - r - 2.0f), roomY = fmaxf(0, (bot - top + 1) * 0.5f - r - 1.5f);
     float px = constrain(pupilX_ + gazeX_ / 12.0f, -1.0f, 1.0f), py = constrain(pupilY_ + gazeY_ / 8.0f, -1.0f, 1.0f);
-    float pcx = vcx + px * roomX, pcy = vcy + py * roomY;
+    PupilAt pa;
+    if (!findPupil(g, x0, x1, y0, y1, px, py, pa)) return;
+    float r = pa.r, pcx = pa.pcx, pcy = pa.pcy;
     uint8_t ink = pack_.outline ? 1 : 0;
     int ri = static_cast<int>(ceilf(r));
     for (int y = static_cast<int>(floorf(pcy)) - ri; y <= static_cast<int>(floorf(pcy)) + ri; ++y) {
@@ -570,7 +607,7 @@ void Face::drawEye(const EyeShape& e, float cx, float cy, int inner, float hScal
       }
     }
     if (!pack_.outline && r >= 4) {   // the highlight: up and to the left in the pupil
-      int hx = static_cast<int>(floorf(pcx - r * 0.5f)), hy = static_cast<int>(floorf(pcy - r * 0.55f));
+      int hx = pa.hx, hy = pa.hy;
       if (inEye(g, hx + 0.5f, hy + 0.5f)) rect(hx, hy, 2, 2, 1);
     }
   }
@@ -668,13 +705,14 @@ void Face::render() {
   if (lively && (look.fx & FX_BOUNCE)) bob -= fabsf(sinf(frame_ * 0.18f)) * 3.0f;
   float sway = (lively && (look.fx & FX_WOBBLE)) ? sinf(frame_ * 0.08f) * 3.0f : 0.0f;
   float cy = SCREEN_H / 2 + pack_.y + gazeY_ + bob;
-  if (talking_) cy -= 2;  // make room for the mouth
+  if (talking_ && pack_.mouth != 2) cy -= 2;  // make room for the mouth
   float gx = gazeX_ + jitterX_ + sway;
 
   // Height scale: emotion-change overshoot, idle squint, dream twitch.
   float hScale = 1.0f + pop_ * look.pop;
   hScale *= 1.0f - squint_ * 0.4f;
   if (sleepLook()) hScale += twitch_ * 2.5f;  // eyelids flutter open a crack
+  else if (pack_.mouth == 2) hScale *= 1.0f + mouth_ * 0.12f;  // no mouth: the eyes swell with the voice
 
   float leftOuter, rightOuter;
   if (pack_.cyclops) {
@@ -706,5 +744,84 @@ void Face::render() {
 void Face::update(uint32_t nowMs) {
   lastFrameMs_ = nowMs;
   stepAnimation(nowMs);
-  render();
+  if (!still_ && !sleepLook() && tricks_.active(nowMs)) renderTrick(nowMs);
+  else render();
+}
+
+// ── tricks ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+bool Face::playTrick(const char* name, const char* arg, int32_t ms) {
+  if (sleepLook() || still_) return false;
+  return tricks_.start(name, arg, ms, millis());
+}
+
+void Face::stopTrick(bool now) { tricks_.stop(millis(), now); }
+
+const char* Face::trickPlaying() { return tricks_.active(millis()) ? tricks_.playing() : ""; }
+
+// Where render() would put the eyes this frame (no bounce or sway: a trick moves them itself).
+void Face::trickHome(tricks::Home& home) {
+  const EmotionLook& look = pack_.looks[static_cast<int>(shown())];
+  float bob = -mouth_ * 2.0f;
+  float cy = SCREEN_H / 2 + pack_.y + gazeY_ + bob;
+  if (talking_ && pack_.mouth != 2) cy -= 2;
+  float gx = gazeX_ + jitterX_;
+  float hScale = (1.0f + pop_ * look.pop) * (1.0f - squint_ * 0.4f);
+  if (pack_.mouth == 2) hScale *= 1.0f + mouth_ * 0.12f;
+  float px = constrain(pupilX_ + gazeX_ / 12.0f, -1.0f, 1.0f), py = constrain(pupilY_ + gazeY_ / 8.0f, -1.0f, 1.0f);
+
+  auto make = [&](const EyeShape& e, float cx, int inner, tricks::Eye& out) {
+    float h = e.h * hScale * (1.0f - blinkAmount_);
+    if (h < 2) h = 2;
+    Geo g = eyeGeo(e, cx, cy, inner, h);
+    out.cx = g.cx;
+    out.cy = (g.top + g.bot) * 0.5f;
+    out.e.w = e.w;
+    out.e.h = h;
+    out.e.rt = g.rt;
+    out.e.rb = g.rb;
+    out.e.st = e.st;
+    out.e.sb = e.sb;
+    out.e.lid = e.lid;
+    out.e.cheek = e.cheek;
+    out.e.inner = static_cast<int8_t>(inner);
+    out.e.outline = pack_.outline;
+    out.pupil = tricks::Pupil();
+    PupilAt pa;
+    int x0 = static_cast<int>(floorf(g.left)), x1 = static_cast<int>(ceilf(g.right));
+    int y0 = static_cast<int>(floorf(g.top)), y1 = static_cast<int>(ceilf(g.bot));
+    if (pack_.glint && h > 12 && findPupil(g, x0, x1, y0, y1, px, py, pa)) {
+      tricks::Pupil& p = out.pupil;
+      p.has = true;
+      p.r = pa.r;
+      p.ox = pa.pcx - out.cx;
+      p.oy = pa.pcy - out.cy;
+      p.roomX = pa.roomX;
+      p.roomY = pa.roomY;
+      p.vx = pa.vcx - out.cx;
+      p.vy = pa.vcy - out.cy;
+      p.hl = !pack_.outline && pa.r >= 4 && inEye(g, pa.hx + 0.5f, pa.hy + 0.5f);
+      p.hx = pa.hx + 1 - out.cx;
+      p.hy = pa.hy + 1 - out.cy;
+    }
+  };
+  if (pack_.cyclops) {   // one eye: both "eyes" start as it (so a trick can split it in two)
+    make(curL_, SCREEN_W / 2 + gx, 1, home.L);
+    home.R = home.L;
+    home.R.e.inner = -1;
+  } else {
+    make(curL_, SCREEN_W / 2 - pack_.gap / 2 - curL_.w / 2 + gx, 1, home.L);
+    make(curR_, SCREEN_W / 2 + pack_.gap / 2 + curR_.w / 2 + gx, -1, home.R);
+  }
+}
+
+void Face::renderTrick(uint32_t nowMs) {
+  tricks::Home home;
+  trickHome(home);
+  float level = soundLevel_ >= 0 ? soundLevel_ : talking_ ? constrain(mouthLevel_ * 4.0f, 0.0f, 1.0f) : -1.0f;
+  const uint8_t* bits = tricks_.render(home, nowMs, level);
+  u8g2_.clearBuffer();
+  u8g2_.setDrawColor(1);
+  u8g2_.drawXBM(0, 0, SCREEN_W, SCREEN_H, bits);
+  u8g2_.sendBuffer();
 }

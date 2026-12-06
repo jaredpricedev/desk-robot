@@ -32,6 +32,7 @@ All Phase 1 messages use the JSON envelope:
 {"type": "wake_cancel", "room_id": "kitchen", "ts": 1700000000.0, "payload": {"client_id": "...", "winner_room": "office", "reason": "arbitration_lost"}}
 {"type": "reflex", "room_id": "office", "ts": 1700000000.0, "payload": {"emo": "thinking", "tilt": 10, "sfx": "chirp_01"}}
 {"type": "choreography", "room_id": "office", "ts": 1700000000.0, "payload": {"emo": "skeptical", "pan": -15, "tilt": 5, "duration_ms": 400}}
+{"type": "choreography", "room_id": "office", "ts": 1700000000.0, "payload": {"trick": "icon", "arg": "bulb", "duration_ms": 300}}
 {"type": "abort_audio", "room_id": "office", "ts": 1700000000.0, "payload": {"reason": "barge_in"}}
 {"type": "state_sync", "room_id": "office", "ts": 1700000000.0, "payload": {"active_room": "office", "previous_room": null, "rooms": ["office"], "timers": [], "tasks": []}}
 ```
@@ -94,6 +95,15 @@ Binary `0x03` frames: one sharp still (JPEG), the answer to a `snapshot` request
 {"type": "drawing", "xbm": "...", "ms": 10000}  // 0.4.4+: a picture in place of the face for ms (at most 60 s), while
                                   // awake. xbm = base64 of 1024 bytes: 64 rows of 16, the leftmost pixel in each
                                   // byte's lowest bit. Sent again as each stroke is added; ms 0 = the face back now.
+                                  // Older firmware ignores it.
+{"type": "trick", "name": "spell", "arg": "HELLO", "ms": 0}
+                                  // 0.5.0+: an eye trick (server/brain/eye_tricks.py lists them): icon, pupils,
+                                  // spell, count, clock, orbit, swap, peek, bounce, merge, roll, stack, melt, scan,
+                                  // loading, listen, glitch. arg: icon / pupils take object names (heart star spiral
+                                  // x check bulb note sun moon bolt gear target cloud drop; icon takes two, one per
+                                  // eye), spell up to 40 characters, count a number. ms: how long a trick that holds a
+                                  // shape (icon pupils spell clock scan loading listen) holds in all; -1 = until
+                                  // {"type":"trick","name":"stop"}; 0 or missing = its own length. Asleep: ignored.
                                   // Older firmware ignores it.
 ```
 
