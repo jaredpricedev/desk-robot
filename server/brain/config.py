@@ -209,6 +209,10 @@ HA_CALENDAR = os.environ.get("HA_CALENDAR", "")
 # never unlocks), "pin" (say the code from LOCK_PIN in server/.env with it: "unlock the front door, 4 3 2 1") or
 # "household" (only for a voice he knows as one of the household).
 UNLOCK_BY_VOICE = os.environ.get("UNLOCK_BY_VOICE", "never").strip().lower()
+
+# Routines ("good morning", "good night", "I'm leaving", "I'm home", and yours): brain/routines.py and
+# server/routines.json. He tells you how it went in his own words (one model call); False: a plain line, faster.
+ROUTINES_IN_HIS_WORDS = True
 # More radio stations, besides the SomaFM ones built in: {"name": {"url": "https://...mp3", "words": ["jazz"]}}.
 # "words" are what you might call it ("play some <word>"). The robot needs ffmpeg for radio; screens don't.
 RADIO_STATIONS: dict = {}

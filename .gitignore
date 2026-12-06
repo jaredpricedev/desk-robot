@@ -16,6 +16,8 @@ firmware/include/secrets.h
 
 # Dashboard settings: personal (your location, your name)
 server/settings.json
+# Your routines (brain/routines.py)
+server/routines.json
 # Perception models: downloaded on first run (brain/perception.py), pinned and checksummed
 server/models/*.task
 server/models/rfdetr_*.onnx

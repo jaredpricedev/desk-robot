@@ -80,7 +80,7 @@ from .stage_directions import emit_timed_choreography, parse_stage_directions
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
 from .screen_ears import ScreenEars
-from . import sound
+from . import routines, sound
 from .eyes import Eyes, resolve_web_asset, rotate_jpeg
 from .perception import Perception
 from .tracker import Tracker
@@ -142,6 +142,8 @@ fast_path_router = FastPathRouter(
     unlock_by_voice=config.UNLOCK_BY_VOICE,
     lock_pin=os.environ.get("LOCK_PIN", ""),
     ha_calendar=config.HA_CALENDAR,
+    routines=routines.load,
+    human=lambda: active_user_name,
 )
 fast_path_router.sound = lambda cmd, room: _sound_request_sync(cmd, room)   # (defined further down)
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
@@ -1739,6 +1741,9 @@ async def _quick_answer(question: str, room_id: str, via: str = "") -> bool:
     fp = await asyncio.to_thread(fast_path_router.try_handle, question, room_id=room_id)
     if fp is None:
         return False
+    if fp.intent == "routine":
+        await _routine_done(fp)
+        return True
     fp.reply = _in_his_words(fp, question)
     print(f"{config.ROBOT_NAME} [{via}fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
     eyes.last_said = fp.reply
@@ -1749,6 +1754,30 @@ async def _quick_answer(question: str, room_id: str, via: str = "") -> bool:
     await say(fp.reply)
     awake_until = time.time() + config.AWAKE_SECONDS
     return True
+
+
+async def _routine_done(fp) -> None:
+    """A routine ran (brain/routines.py): he tells you about it in his own words, then sleeps if it's bedtime."""
+    global awake_until, _sent_to_sleep
+    data = fp.data
+    print(f"{config.ROBOT_NAME} [routine/{data['routine']}, {fp.elapsed_ms:.0f}ms]: done {data['done']}"
+          + (f", couldn't {data['failed']}" if data["failed"] else ""))
+    await _broadcast_hub_state()
+    if config.ROUTINES_IN_HIS_WORDS and brain is not None:
+        await converse(data["prompt"], interruptible=False)
+    else:
+        eyes.last_said = fp.reply
+        await send_to_robot({"type": "emotion", "name": fp.emotion})
+        await say(fp.reply)
+    if data.get("sleep"):
+        _sent_to_sleep = True
+        if tracker is not None and tracker.enabled:
+            await set_tracking(False)
+        await send_to_robot({"type": "emotion", "name": "sleepy"})
+        await fall_asleep()
+        awake_until = 0.0
+    else:
+        awake_until = time.time() + config.AWAKE_SECONDS
 
 
 async def presence_loop() -> None:
@@ -3084,6 +3113,11 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         await send_to_robot({"type": "emotion", "name": "neutral"})
         await say(lines["track_off"])
         return
+    if any(p in norm for p in config.SLEEP_PHRASES) and \
+            routines.match(question or text, routines.load(), config.ROBOT_NAME.lower()) is not None:
+        # "Good night" is a routine too (lights off, lock up, tomorrow's first thing), and he sleeps after it.
+        if await _quick_answer(question or text, hub_registry.active_room or config.DEFAULT_ROOM_ID):
+            return
     if any(p in norm for p in config.SLEEP_PHRASES):
         # "Rocky, sleep": goodnight line, sleepy face, and only "hey Rocky"
         # wakes him. No brain call.

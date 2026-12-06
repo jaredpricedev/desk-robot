@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -296,6 +297,8 @@ class FastPathRouter:
         unlock_by_voice: str = "never",
         lock_pin: str = "",
         ha_calendar: str = "",
+        routines: Callable[[], dict] | None = None,
+        human: Callable[[], str] | None = None,
     ) -> None:
         self.ha = ha
         self.timers = timers
@@ -311,6 +314,9 @@ class FastPathRouter:
         self.unlock_by_voice = unlock_by_voice                     # "never", "pin" or "household"
         self.lock_pin = "".join(ch for ch in str(lock_pin or "") if ch.isdigit())
         self.ha_calendar = ha_calendar                             # a Home Assistant calendar to add events to
+        self.routines = routines                                   # () -> the routines (brain/routines.py load)
+        self.human = human or (lambda: "your human")
+        self._local = threading.local()                            # (a routine's steps don't start routines)
 
     def try_handle(self, utterance: str, *, room_id: str = "default") -> FastPathResult | None:
         """Attempt deterministic handling. Returns FastPathResult or None for LLM fallback."""
@@ -322,7 +328,8 @@ class FastPathRouter:
             return None
 
         res = (
-            self._try_timer(text, room_id)
+            self._try_routine(text, room_id)
+            or self._try_timer(text, room_id)
             or self._try_reminder(text, room_id)
             or self._try_sound(text, room_id)
             or self._try_weather_or_time(text)
@@ -340,6 +347,84 @@ class FastPathRouter:
         if res is not None:
             res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return res
+
+    # ── Routines ──────────────────────────────────────────────────────────────
+
+    _GREETING = {"good morning": "Good morning.", "good night": "Good night.", "leaving": "See you later.",
+                 "home": "Welcome home."}
+
+    def _try_routine(self, text: str, room_id: str) -> FastPathResult | None:
+        if self.routines is None or getattr(self._local, "busy", False):
+            return None
+        from . import routines as routine_book
+
+        book = self.routines()
+        name = routine_book.match(text, book)
+        if name is None:
+            return None
+        r = book[name]
+        done, failed = [], []
+        self._local.busy = True
+        try:
+            for step in r.get("steps") or []:
+                res = self.try_handle(str(step), room_id=room_id)
+                if res is None:
+                    failed.append(str(step))
+                elif res.emotion in ("confused", "sad"):
+                    failed.append(str(step))
+                else:
+                    done.append(res.reply.rstrip("."))
+        finally:
+            self._local.busy = False
+        facts = self._brief(r.get("brief") or [])
+        if r.get("news") and self.news is not None:
+            heads = self.news.headlines()
+            if heads.get("ok"):
+                facts.append(news_spoken(heads))
+        plain = " ".join([self._GREETING.get(name, "Done.")] + facts + [d + "." for d in done])
+        data = {"routine": name, "done": done, "failed": failed, "facts": facts, "sleep": bool(r.get("sleep")),
+                "prompt": routine_book.prompt(name, self.human(), text, done, facts)}
+        return FastPathResult(True, "routine", plain, "sleepy" if r.get("sleep") else "happy", data)
+
+    def _brief(self, items: list[str]) -> list[str]:
+        """The facts a routine gives: weather, calendar, reminders (today's), tomorrow (first alarm and event)."""
+        facts: list[str] = []
+        now = datetime.datetime.now()
+        end_of_today = datetime.datetime.combine(now.date(), datetime.time(23, 59, 59)).timestamp()
+        for item in items:
+            try:
+                if item == "weather" and self.weather is not None:
+                    w = self.weather.get_weather()
+                    if w.get("ok"):
+                        facts.append(w["summary"])
+                elif item == "calendar" and self.calendar is not None and self.calendar.configured:
+                    facts.append(self.calendar.format_today())
+                elif item == "reminders" and self.reminders is not None:
+                    due = [r for r in self.reminders.list_pending()
+                           if r["fire_at"] <= end_of_today and r["kind"] == "reminder"]
+                    if due:
+                        facts.append("Reminders today: " + ", ".join(f"{r['title']} at {r['fire_time_str']}"
+                                                                     for r in due[:4]) + ".")
+                elif item == "tomorrow":
+                    tomorrow = now.date() + datetime.timedelta(days=1)
+                    if self.reminders is not None:
+                        alarms = [r for r in self.reminders.list_pending() if r["kind"] == "alarm"
+                                  and datetime.datetime.fromtimestamp(r["fire_at"]).date() <= tomorrow]
+                        if alarms:
+                            facts.append(f"Alarm set for {alarms[0]['fire_time_str']}.")
+                    if self.calendar is not None and self.calendar.configured:
+                        first = self.calendar.events_for_day(tomorrow)
+                        if first:
+                            e = first[0]
+                            facts.append(f"First thing tomorrow: {e['summary']}"
+                                         + (f" at {e['time_str']}." if not e["all_day"] else "."))
+                    if self.weather is not None:
+                        f = self.weather.forecast("tomorrow")
+                        if f.get("ok"):
+                            facts.append(f["summary"])
+            except Exception as e:   # a brief with a gap beats no routine
+                print(f"  (routine brief: {item} failed: {e})")
+        return facts
 
     # ── Music & sleep sounds ──────────────────────────────────────────────────
 
