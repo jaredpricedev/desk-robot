@@ -201,7 +201,7 @@ CAMERA_FPS = 10
 CAMERA_STREAM_SIZE = "vga"   # "vga" 640x480 (sharper face tracking, ~170 KB/s of WiFi) or "qvga" 320x240
 LIVE_VIEW_PORT = 8767   # the brain's own page + API. The launcher (server/launcher.py) serves the dashboard on 8766
                         # and passes these through; without the launcher, open this port directly
-LIVE_VIEW_BIND = "127.0.0.1"  # this computer only. "0.0.0.0" would show the page and camera to the whole LAN
+LIVE_VIEW_BIND = os.environ.get("LIVE_VIEW_BIND") or "127.0.0.1"  # this computer only by default; "0.0.0.0" for LAN web clients
                               # (the controls still answer this computer only).
 SEND_CAMERA_TO_BRAIN = True  # let Rocky see the camera at all (False = no picture ever goes to the model)
 # Seeing better (dashboard: Settings > Vision).
@@ -356,3 +356,7 @@ HA_TOKEN = os.environ.get("HA_TOKEN") or ""
 COMPANION_DB_PATH = os.environ.get("COMPANION_DB_PATH") or str(
     Path(__file__).resolve().parent.parent / "data" / "companion.db"
 )
+
+# ── Presence & Web Frontend (Phase 3) ────────────────────────────────────────
+PRESENCE_IDLE_SLEEP_S = float(os.environ.get("PRESENCE_IDLE_SLEEP_S") or 300.0)
+PRESENCE_POLL_S = float(os.environ.get("PRESENCE_POLL_S") or 5.0)

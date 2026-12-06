@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import mimetypes
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +53,22 @@ def rotate_jpeg(jpeg: bytes, deg: int, mirror: bool = False) -> bytes:
         img = cv2.flip(img, 1)
     ok, out = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
     return out.tobytes() if ok else jpeg
+
+
+def resolve_web_asset(web_dir: Path, rel_name: str) -> tuple[Path, str] | None:
+    """Safely resolve a file inside `web_dir` (blocking traversal) and return `(path, content_type)`."""
+    root = web_dir.resolve()
+    target = (root / rel_name).resolve()
+    if root not in target.parents or not target.is_file():
+        return None
+    ctype, _ = mimetypes.guess_type(str(target))
+    if target.suffix == ".js":
+        ctype = "application/javascript; charset=utf-8"
+    elif target.suffix == ".css":
+        ctype = "text/css; charset=utf-8"
+    elif target.suffix == ".html":
+        ctype = "text/html; charset=utf-8"
+    return target, (ctype or "application/octet-stream")
 
 
 class Eyes:
@@ -117,10 +135,11 @@ class Eyes:
             return self.frame_seq
 
     # ── browser ─────────────────────────────────────────────────────────────
-    def serve(self, port: int, bind: str = "127.0.0.1") -> None:
+    def make_handler(self, bind: str = "127.0.0.1"):
         eyes = self
         page = (Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
                 .replace("{name}", config.ROBOT_NAME).encode())
+        web_dir = (Path(__file__).resolve().parent.parent.parent / "web").resolve()
         local_hosts = ("localhost", "127.0.0.1", "::1", bind.lower())
 
         class Handler(BaseHTTPRequestHandler):
@@ -130,12 +149,22 @@ class Eyes:
             def log_message(self, *args) -> None:  # keep the console quiet
                 pass
 
-            def _local(self) -> bool:
+            def _is_lan_host(self, host: str) -> bool:
+                if host in local_hosts or host.endswith(".local"):
+                    return True
+                try:
+                    ip = ipaddress.ip_address(host)
+                    return ip.is_private or ip.is_loopback
+                except ValueError:
+                    return False
+
+            def _local(self, allow_lan: bool = False) -> bool:
                 # A malicious web page can point its own domain at 127.0.0.1
                 # (DNS rebinding) and read a localhost server. Only answer
-                # requests addressed to us by a local name.
+                # requests addressed to us by a local/LAN name.
                 host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()   # "[::1]:8767" too
-                if host not in local_hosts:
+                ok_host = self._is_lan_host(host) if (allow_lan and bind == "0.0.0.0") else (host in local_hosts)
+                if not ok_host:
                     self._reply(403, "text/plain", b"forbidden")
                     return False
                 # Another site's page making the browser fetch us (an <img>, a script) is refused; following a
@@ -194,17 +223,37 @@ class Eyes:
                     return
                 self._reply(200, "application/json", json.dumps({"ok": True, **(result or {})}).encode())
 
-            def do_GET(self) -> None:
-                if not self._local():
+            def _serve_web_file(self, rel_name: str) -> None:
+                resolved = resolve_web_asset(web_dir, rel_name)
+                if resolved is None:
+                    self._reply(404, "text/plain", b"not found")
                     return
-                if self.path == "/":
+                target, ctype = resolved
+                self._reply(200, ctype, target.read_bytes())
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
+                query = urllib.parse.parse_qs(parsed.query)
+                is_web = path == "/companion" or path == "/web" or path.startswith("/web/") or (
+                    path == "/" and "mode" in query
+                )
+                if not self._local(allow_lan=is_web):
+                    return
+                if path == "/" and "mode" in query:
+                    self._serve_web_file("index.html")
+                elif path in ("/companion", "/web", "/web/"):
+                    self._serve_web_file("index.html")
+                elif path.startswith("/web/"):
+                    self._serve_web_file(path[len("/web/"):])
+                elif path == "/":
                     self._reply(200, "text/html; charset=utf-8", page)
-                elif self.path == "/frame":
+                elif path == "/frame":
                     if eyes.jpeg:
                         self._reply(200, "image/jpeg", eyes.jpeg)
                     else:
                         self._reply(503, "text/plain", b"no frame yet")
-                elif self.path == "/status":
+                elif path == "/status":
                     st = {
                         "fps": round(eyes.fps(), 1),
                         "frame_age_s": round(time.time() - eyes.frame_at, 1) if eyes.frame_at else None,
@@ -220,7 +269,7 @@ class Eyes:
                         except Exception as e:  # never let a status bug kill the page
                             st["state_error"] = str(e)
                     self._reply(200, "application/json", json.dumps(st).encode())
-                elif self.path == "/stream":
+                elif path == "/stream":
                     self._stream()
                 else:
                     self._reply(404, "text/plain", b"not found")
@@ -257,7 +306,10 @@ class Eyes:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-        server = ThreadingHTTPServer((bind, port), Handler)
+        return Handler
+
+    def serve(self, port: int, bind: str = "127.0.0.1") -> None:
+        server = ThreadingHTTPServer((bind, port), self.make_handler(bind))
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
 

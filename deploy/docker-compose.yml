@@ -1,0 +1,21 @@
+services:
+  companion-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: desk-robot-hub
+    restart: unless-stopped
+    env_file:
+      - ../server/.env
+    environment:
+      # Bind web UI to LAN inside container; host firewall / LAN-only network recommended
+      LIVE_VIEW_BIND: "0.0.0.0"
+      COMPANION_DB_PATH: "/app/server/data/companion.db"
+    ports:
+      - "8765:8765"   # Hub <-> Bodies WebSocket
+      - "8767:8767"   # Web UI (?mode=mirror, ?mode=dashboard) & V2 camera console
+    volumes:
+      - ../server/data:/app/server/data
+      - ../server/settings.json:/app/server/settings.json
+      - ../server/faces:/app/server/faces
+      - ../server/characters:/app/server/characters

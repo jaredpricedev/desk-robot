@@ -1,0 +1,16 @@
+[Unit]
+Description=Rocky Whole-Home Companion Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/desk-robot/server
+EnvironmentFile=/opt/desk-robot/server/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/desk-robot/server/.venv/bin/python -u -m brain.main
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

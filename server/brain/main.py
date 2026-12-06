@@ -47,7 +47,7 @@ import time
 
 import websockets
 
-from hub import HubRegistry, WakeArbitrator, extract_token, make_envelope, parse_message
+from hub import HubRegistry, PresenceManager, WakeArbitrator, extract_token, make_envelope, parse_message
 from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, build_tool_actions
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
@@ -78,6 +78,7 @@ ha_client = HomeAssistantClient(url=config.HA_URL, token=config.HA_TOKEN)
 task_tracker = TaskTracker(config.COMPANION_DB_PATH)
 timer_manager = TimerManager(active_room_provider=lambda: hub_registry.active_room)
 fast_path_router = FastPathRouter(ha_client, timer_manager, task_tracker)
+presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
 voice_backend: VoiceBackend | None = None
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
 MAX_GREETING = 8
@@ -136,6 +137,12 @@ async def send_to_robot(payload: dict) -> bool:
         current_emotion = payload.get("name", current_emotion)
         if body is not None:
             body.feel(current_emotion)
+        # Mirror live expressions to connected web clients (magic_mirror / dashboard).
+        room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+        await hub_registry.broadcast(
+            make_envelope("choreography", room, {"emo": current_emotion}),
+            device_types={"magic_mirror", "dashboard"},
+        )
     # Where the head was last sent, whoever sent it (the dashboard's sliders, `look`, tracking, a dance, body
     # language), for the dashboard: its sliders show this. Asleep, the robot centers the head itself.
     if kind in ("pan", "tilt") and isinstance(payload.get("deg"), (int, float)):
@@ -305,7 +312,7 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
         await _init_desk_robot(client)
     else:
         print(f"client connected! ({client.device_type} in room={client.room_id}, {peer}, caps={list(client.capabilities)})")
-    await hub_registry.broadcast_state_sync()
+    await _broadcast_hub_state()
 
     try:
         async for message in websocket:
@@ -376,6 +383,74 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                     msg_room,
                     reason=str(ev_payload.get("reason") or "barge_in"),
                 )
+                continue
+
+            if ev_type == "presence_event":
+                await presence_manager.update_presence(
+                    msg_room,
+                    bool(ev_payload.get("occupied", True)),
+                    sensor_entity=str(ev_payload.get("sensor_entity") or ""),
+                )
+                await _broadcast_hub_state()
+                continue
+
+            if ev_type == "task_add":
+                title = str(ev_payload.get("title") or "").strip()
+                if title:
+                    task_tracker.add_task(
+                        title,
+                        list_name=str(ev_payload.get("list_name") or "tasks"),
+                        room_id=msg_room,
+                    )
+                    await _broadcast_hub_state()
+                continue
+
+            if ev_type == "task_complete":
+                title = str(ev_payload.get("title") or "").strip()
+                if title:
+                    task_tracker.complete_task(title, room_id=msg_room)
+                    await _broadcast_hub_state()
+                continue
+
+            if ev_type == "timer_action":
+                act = str(ev_payload.get("action") or "start").lower()
+                if act == "start":
+                    dur = float(ev_payload.get("duration_seconds") or 300)
+                    timer_manager.start_timer(dur, label=str(ev_payload.get("label") or ""), room_id=msg_room)
+                elif act == "cancel":
+                    timer_manager.cancel_timer(
+                        label=str(ev_payload.get("label") or "") or None,
+                        timer_id=str(ev_payload.get("timer_id") or "") or None,
+                    )
+                await _broadcast_hub_state()
+                continue
+
+            if ev_type == "ha_action":
+                domain = str(ev_payload.get("domain") or "light").lower()
+                if domain == "light":
+                    ha_client.control_light(
+                        str(ev_payload.get("target") or msg_room),
+                        bool(ev_payload.get("on", True)),
+                        brightness_pct=ev_payload.get("brightness_pct"),
+                        default_area=msg_room,
+                    )
+                elif domain == "climate":
+                    ha_client.set_climate(
+                        str(ev_payload.get("target") or ""),
+                        temperature=ev_payload.get("temperature"),
+                        hvac_mode=ev_payload.get("hvac_mode"),
+                        default_area=msg_room,
+                    )
+                await _broadcast_hub_state()
+                continue
+
+            if ev_type == "text_command":
+                cmd_text = str(ev_payload.get("text") or "").strip()
+                if cmd_text:
+                    hub_registry.set_active_room(msg_room)
+                    eyes.last_heard = cmd_text
+                    await _broadcast_hub_state()
+                    asyncio.create_task(_handle_text_command(cmd_text, msg_room))
                 continue
 
             if ev_type == "state":
@@ -911,11 +986,43 @@ ABILITIES = {
 
 
 async def _broadcast_hub_state() -> None:
-    """Push active_room, timers, and open tasks to connected hub clients."""
+    """Push active_room, timers, open tasks, presence, and live transcript to connected hub clients."""
+    momentum = task_tracker.momentum_summary()
     await hub_registry.broadcast_state_sync({
         "timers": timer_manager.snapshot(),
         "tasks": task_tracker.snapshot(),
+        "presence": presence_manager.snapshot(),
+        "emotion": current_emotion,
+        "last_heard": eyes.last_heard,
+        "last_said": eyes.last_said,
+        "completed_recent": momentum["completed_recent"],
     })
+
+
+async def _handle_text_command(cmd_text: str, room_id: str) -> None:
+    """Handle tap-to-talk or typed dashboard commands via Fast Path first, else LLM."""
+    global awake_until
+    fp = fast_path_router.try_handle(cmd_text, room_id=room_id)
+    if fp is not None:
+        print(f"{config.ROBOT_NAME} [web/fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
+        eyes.last_said = fp.reply
+        await send_to_robot({"type": "emotion", "name": fp.emotion})
+        await _broadcast_hub_state()
+        await say(fp.reply)
+        awake_until = time.time() + config.AWAKE_SECONDS
+        return
+    await converse(cmd_text)
+    await _broadcast_hub_state()
+
+
+async def presence_loop() -> None:
+    """Poll Home Assistant mmWave/motion presence sensors and sleep idle rooms."""
+    while True:
+        await asyncio.sleep(config.PRESENCE_POLL_S)
+        try:
+            await presence_manager.poll_home_assistant(ha_client)
+        except Exception as e:
+            print(f"(presence poll error: {e})")
 
 
 async def _on_timer_fire(rec, fire_room: str) -> None:
@@ -2043,6 +2150,7 @@ async def main() -> None:
     eyes.serve(config.LIVE_VIEW_PORT, config.LIVE_VIEW_BIND)
     print(f"live view + controls: http://localhost:{config.LIVE_VIEW_PORT}/  (this computer only; the launcher's "
           f"dashboard on :8766 adds settings and a Start button)")
+    print(f"companion web UI:     http://localhost:{config.LIVE_VIEW_PORT}/?mode=dashboard  |  /?mode=mirror")
     if not os.environ.get("ROBOT_TOKEN"):
         print("WARNING: ROBOT_TOKEN is not set in server/.env — the robot will be refused")
     global tracker, brain, main_loop, perception, body, dancer, voice_backend
@@ -2105,6 +2213,7 @@ async def main() -> None:
         doze_task = asyncio.create_task(doze_loop())
         head_task = asyncio.create_task(head_loop())
         mic_task = asyncio.create_task(mic_watch())
+        presence_task = asyncio.create_task(presence_loop())
         if config.LISTEN_ON_START:
             await start_listening()
         try:
@@ -2117,6 +2226,7 @@ async def main() -> None:
             doze_task.cancel()
             head_task.cancel()
             mic_task.cancel()
+            presence_task.cancel()
             if ears is not None:
                 stop_listening()
 

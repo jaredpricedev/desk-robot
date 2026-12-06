@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rocky — Whole-Home Companion</title>
+  <link rel="stylesheet" href="/web/styles.css" />
+</head>
+<body>
+  <!-- ── Magic Mirror View (?mode=mirror) ── -->
+  <main class="mirror-layout" aria-label="Magic Mirror">
+    <section class="mirror-clock">
+      <div id="mirror-time" class="mirror-time">--:--</div>
+      <div id="mirror-date" class="mirror-date">Loading...</div>
+    </section>
+
+    <section class="mirror-weather">
+      <div id="mirror-temp" class="mirror-temp">72°</div>
+      <div id="mirror-wx-meta" class="mirror-wx-meta">Local Companion</div>
+    </section>
+
+    <section class="mirror-center">
+      <canvas id="mirror-face" class="mirror-face-canvas" width="360" height="220"></canvas>
+      <div id="mirror-caption" class="mirror-caption"></div>
+    </section>
+
+    <section class="mirror-priorities">
+      <div class="mirror-section-title">Top 3 Priorities</div>
+      <ul id="mirror-priorities" class="mirror-list"></ul>
+    </section>
+
+    <section id="mirror-timers" class="mirror-timers"></section>
+
+    <section class="mirror-briefing">
+      <div id="mirror-briefing-title" class="mirror-section-title">Daily Briefing</div>
+      <div id="mirror-briefing-body" class="muted" style="color:#ffffff;">Synced with Hub</div>
+    </section>
+  </main>
+
+  <!-- ── Home Dashboard View (?mode=dashboard) ── -->
+  <main class="dashboard-layout" aria-label="Home Dashboard">
+    <header class="dash-header">
+      <div class="dash-brand">
+        <span id="ws-dot" class="status-dot"></span>
+        <strong>Rocky Companion</strong>
+        <span id="ws-status" class="muted">Connecting...</span>
+        <span id="active-room-badge" class="muted">Active: —</span>
+      </div>
+      <div class="dash-controls">
+        <a id="switch-mode-link" class="btn" href="?mode=mirror">Mirror Mode</a>
+        <a class="btn" href="/">V2 Camera Console</a>
+      </div>
+    </header>
+
+    <section id="auth-banner" class="auth-banner">
+      <span class="muted" style="color:#ffb84d;">Enter your <code>ROBOT_TOKEN</code> (from <code>server/.env</code>) to connect this browser:</span>
+      <input id="token-input" type="password" placeholder="ROBOT_TOKEN" style="max-width:280px;" />
+      <button id="save-token-btn" class="primary">Connect</button>
+    </section>
+
+    <div class="dash-grid">
+      <section class="card">
+        <h2>Companion Face</h2>
+        <div class="face-stage">
+          <canvas id="dash-face" class="dash-face-canvas" width="320" height="200"></canvas>
+        </div>
+        <div id="emo-buttons" class="emo-row"></div>
+      </section>
+
+      <section class="card">
+        <h2>Talk &amp; Live Transcript</h2>
+        <ul id="dash-transcript" class="transcript-list"></ul>
+        <form id="cmd-form" class="row">
+          <input id="cmd-input" type="text" placeholder="Ask Rocky or say 'Turn off kitchen lights'..." autocomplete="off" />
+          <button type="submit" class="primary">Send</button>
+        </form>
+        <div class="row">
+          <button id="ptt-btn" type="button" style="flex:1;">Tap to Talk</button>
+          <button id="barge-in-btn" type="button" class="danger">Stop / Barge-In</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Tasks &amp; Priorities</h2>
+        <ul id="dash-tasks" class="task-list"></ul>
+        <form id="task-form" class="row">
+          <input id="task-input" type="text" placeholder="Capture a task..." autocomplete="off" />
+          <button type="submit" class="primary">Add</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Active Timers</h2>
+        <ul id="dash-timers" class="timer-list"></ul>
+        <div class="row">
+          <button type="button" data-timer-sec="60">+1m</button>
+          <button type="button" data-timer-sec="300">+5m</button>
+          <button type="button" data-timer-sec="600">+10m</button>
+          <button type="button" data-timer-sec="1500">+25m</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Smart-Home Quick Toggles</h2>
+        <div class="toggle-grid">
+          <button type="button" data-ha-light="kitchen" data-ha-on="true">Kitchen On</button>
+          <button type="button" data-ha-light="kitchen" data-ha-on="false">Kitchen Off</button>
+          <button type="button" data-ha-light="office" data-ha-on="true">Office On</button>
+          <button type="button" data-ha-light="office" data-ha-on="false">Office Off</button>
+          <button type="button" data-ha-light="living room" data-ha-on="true">Living On</button>
+          <button type="button" data-ha-light="living room" data-ha-on="false">Living Off</button>
+        </div>
+        <span class="muted">Configure <code>HA_URL</code> and <code>HA_TOKEN</code> in <code>server/.env</code> for live Home Assistant control.</span>
+      </section>
+    </div>
+  </main>
+
+  <script src="/web/face.js"></script>
+  <script src="/web/app.js"></script>
+</body>
+</html>
