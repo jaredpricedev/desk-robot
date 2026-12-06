@@ -48,6 +48,7 @@ import time
 import websockets
 
 from hub import HubRegistry, WakeArbitrator, extract_token, make_envelope, parse_message
+from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, build_tool_actions
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
 from . import computer, config, decisions, drawing, faces, mouth, personality, pictionary, settings
@@ -55,6 +56,7 @@ from . import focus as focus_mode
 from . import watch as watch_mode
 from .body import Body
 from .dance import Dancer, length as dance_length
+from .fast_path import FastPathRouter
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
 from .eyes import Eyes, rotate_jpeg
@@ -72,6 +74,10 @@ reflex_dispatcher = ReflexDispatcher(
     ReflexConfig(emo=config.REFLEX_EMO, tilt=config.REFLEX_TILT, sfx=config.REFLEX_SFX),
 )
 barge_in_controller = BargeInController(hub_registry)
+ha_client = HomeAssistantClient(url=config.HA_URL, token=config.HA_TOKEN)
+task_tracker = TaskTracker(config.COMPANION_DB_PATH)
+timer_manager = TimerManager(active_room_provider=lambda: hub_registry.active_room)
+fast_path_router = FastPathRouter(ha_client, timer_manager, task_tracker)
 voice_backend: VoiceBackend | None = None
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
 MAX_GREETING = 8
@@ -899,7 +905,32 @@ ABILITIES = {
     "watch_for": _sync(watch_ability),
     # the computer abilities (computer.py) are plain functions: no event loop, nothing sent to the robot
     **{name: (lambda fn: lambda args: (fn(args), None))(fn) for name, fn in computer.ACTIONS.items()},
+    # Phase 2 smart-home, timers, and shared task tools (same tools used by Fast Path)
+    **build_tool_actions(ha_client, timer_manager, task_tracker, room_provider=lambda: hub_registry.active_room or config.DEFAULT_ROOM_ID),
 }
+
+
+async def _broadcast_hub_state() -> None:
+    """Push active_room, timers, and open tasks to connected hub clients."""
+    await hub_registry.broadcast_state_sync({
+        "timers": timer_manager.snapshot(),
+        "tasks": task_tracker.snapshot(),
+    })
+
+
+async def _on_timer_fire(rec, fire_room: str) -> None:
+    """Announce a finished timer in the user's current active room (room-to-room handoff)."""
+    global awake_until
+    print(f"  (timer done: {rec.label} -> room={fire_room})")
+    awake_until = max(awake_until, time.time() + config.AWAKE_SECONDS)
+    await hub_registry.send_to_room(
+        fire_room,
+        make_envelope("choreography", fire_room, {"emo": "excited", "pan": 0, "tilt": 10, "duration_ms": 300}),
+    )
+    await wake_up()
+    await send_to_robot({"type": "emotion", "name": "excited"})
+    await say(f"Time's up! Your {rec.label} is done.")
+    await _broadcast_hub_state()
 
 
 # ── Settings (server/settings.json, edited in the dashboard) ─────────────────
@@ -1966,6 +1997,16 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         await say(lines["wake"])
         awake_until = time.time() + config.AWAKE_SECONDS
         return
+    # Phase 2 Fast Path: intercept deterministic smart-home, timer, and quick list commands (<300ms, no LLM call).
+    active_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
+    fp = fast_path_router.try_handle(question, room_id=active_room)
+    if fp is not None:
+        print(f"{config.ROBOT_NAME} [fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
+        await send_to_robot({"type": "emotion", "name": fp.emotion})
+        await _broadcast_hub_state()
+        await say(fp.reply)
+        awake_until = time.time() + config.AWAKE_SECONDS
+        return
     finished = await converse(question, ended_at, heard_at)
     while not finished:
         # He was cut off while thinking: wait for the rest of the sentence
@@ -2010,7 +2051,7 @@ async def main() -> None:
     main_loop = loop
     brain = RobotBrain(
         ABILITIES, quick=computer.QUICK,
-        extra_tools=lambda: computer.tools(computer.controller) + (
+        extra_tools=lambda: computer.tools(computer.controller) + TOOL_SCHEMAS + (
             [focus_mode.TOOL, watch_mode.TOOL] if decisions.available() else []),   # both need the Decisions API
         # Pictionary: he never names the drawing up now, and says nothing before checking a guess (he'd guess the
         # result, or the answer)
@@ -2022,7 +2063,14 @@ async def main() -> None:
         tts_stream=mouth.stream,
         leveler_factory=mouth.Leveler,
     )
-    wake_arbitrator.on_result = lambda _res: _sync_active_robot()
+    timer_manager.on_fire = _on_timer_fire
+    timer_manager.on_change = lambda _timers: _broadcast_hub_state()
+
+    def _on_wake_grant(res) -> None:
+        _sync_active_robot()
+        timer_manager.handoff_room(res.winner.room_id)
+
+    wake_arbitrator.on_result = _on_wake_grant
     tracker = Tracker(eyes, lambda p, t, on: loop.call_soon_threadsafe(head_moves.put_nowait, (p, t, on)))
     body = Body(send_to_robot, tracker)
     dancer = Dancer(send_to_robot, tracker)
@@ -2063,6 +2111,8 @@ async def main() -> None:
             await console_loop()
         finally:
             wake_arbitrator.cancel()
+            timer_manager.shutdown()
+            task_tracker.close()
             voice_task.cancel()
             doze_task.cancel()
             head_task.cancel()

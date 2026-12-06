@@ -349,3 +349,10 @@ VOICE_BACKEND = os.environ.get("VOICE_BACKEND") or "cascaded"  # "cascaded" or "
 REFLEX_EMO = "thinking"          # immediate <100 ms reflex on vad_end
 REFLEX_TILT = 10                 # head tilt degrees for vad_end reflex
 REFLEX_SFX = "chirp_01"          # optional short reflex sound cue
+
+# ── Fast Path, Home Assistant & Shared Tasks (Phase 2) ───────────────────────
+HA_URL = os.environ.get("HA_URL") or ""
+HA_TOKEN = os.environ.get("HA_TOKEN") or ""
+COMPANION_DB_PATH = os.environ.get("COMPANION_DB_PATH") or str(
+    Path(__file__).resolve().parent.parent / "data" / "companion.db"
+)

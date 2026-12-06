@@ -1,0 +1,339 @@
+"""Fast-Path deterministic intent router (Alexa replacement).
+
+Intercepts deterministic smart-home, timer, and quick list/task commands before
+the LLM so they execute in <300ms with cached/templated in-character replies.
+Complex, multi-step, or open-ended requests return None to fall back to the LLM
+(which exposes the exact same tools).
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from tools.home_assistant import HomeAssistantClient
+from tools.tasks import TaskTracker
+from tools.timers import TimerManager, format_duration
+
+_WORD_NUMBERS: dict[str, int] = {
+    "a": 1,
+    "an": 1,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "fifteen": 15,
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "forty-five": 45,
+    "sixty": 60,
+}
+
+# Compound/open-ended phrasing should fall back to the LLM rather than being half-handled.
+_COMPOUND_RE = re.compile(
+    r"\b(?:and\s+(?:then|also|tell|explain|play|set|turn|add|check|ask|what|why|how)|"
+    r"after\s+that|because\s+|if\s+it|when\s+i)\b",
+    re.IGNORECASE,
+)
+
+# ── Light patterns ────────────────────────────────────────────────────────────
+_LIGHT_ON_OFF_RE = re.compile(
+    r"^(?:please\s+)?(?:turn|switch|shut)\s+(?P<state>on|off)\s+(?:the\s+)?(?P<target>.+?)(?:\s+please)?[.!?]*$"
+    r"|^(?:please\s+)?(?:turn|switch|shut)\s+(?:the\s+)?(?P<target2>.+?)\s+(?P<state2>on|off)(?:\s+please)?[.!?]*$"
+    r"|^(?:the\s+)?(?P<target3>[a-z0-9 ]*?\s*lights?)\s+(?P<state3>on|off)[.!?]*$",
+    re.IGNORECASE,
+)
+_LIGHT_DIM_RE = re.compile(
+    r"^(?:please\s+)?(?:dim|set|brighten)\s+(?:the\s+)?(?P<target>.+?\b(?:lights?|lamps?|bulbs?))\s+(?:to\s+)?(?P<pct>\d{1,3})\s*(?:%|percent)[.!?]*$",
+    re.IGNORECASE,
+)
+_LIGHT_KEYWORD_RE = re.compile(r"\b(?:lights?|lamps?|bulbs?)\b", re.IGNORECASE)
+
+# ── Climate patterns ──────────────────────────────────────────────────────────
+_CLIMATE_TEMP_RE = re.compile(
+    r"^(?:please\s+)?set\s+(?:the\s+)?(?:(?P<target>[a-z ]+?)\s+)?(?:thermostat|temperature|temp|ac|air\s*conditioning|heat|heater|climate)\s+(?:to\s+)?(?P<temp>\d{2}(?:\.\d)?)\s*(?:degrees?|°|f|c)?[.!?]*$",
+    re.IGNORECASE,
+)
+_CLIMATE_MODE_RE = re.compile(
+    r"^(?:please\s+)?(?:turn|switch)\s+(?P<state>on|off)\s+(?:the\s+)?(?:(?P<target>[a-z ]+?)\s+)?(?P<kind>ac|air\s*conditioning|heat|heater|thermostat|hvac)[.!?]*$"
+    r"|^(?:please\s+)?set\s+(?:the\s+)?(?:(?P<target2>[a-z ]+?)\s+)?(?:thermostat|hvac|climate)\s+to\s+(?P<mode>heat|cool|auto|off)[.!?]*$",
+    re.IGNORECASE,
+)
+
+# ── Timer patterns ────────────────────────────────────────────────────────────
+_DURATION_PART_RE = re.compile(
+    r"(?P<num>\d+(?:\.\d+)?|a|an|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty-five|forty|sixty)\s*"
+    r"(?P<unit>hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
+    re.IGNORECASE,
+)
+_TIMER_START_RE = re.compile(
+    r"^(?:please\s+)?(?:set|start|create|make|put)\s+(?:a\s+|an\s+|me\s+a\s+)?(?P<body>.+?\btimer\b.*?|\btimer\b.+)[.!?]*$",
+    re.IGNORECASE,
+)
+_TIMER_CANCEL_RE = re.compile(
+    r"^(?:please\s+)?(?:cancel|stop|delete|clear|kill)\s+(?:the\s+|my\s+)?(?:(?P<label>[a-z0-9 ]+?)\s+)?timers?[.!?]*$",
+    re.IGNORECASE,
+)
+_TIMER_STATUS_RE = re.compile(
+    r"^(?:how\s+much\s+time(?:\s+is)?\s+left(?:\s+on\s+(?:the|my)\s+timer)?|"
+    r"(?:check|show|what(?:'s| is)\s+on)\s+(?:the\s+|my\s+)?timers?)[.!?]*$",
+    re.IGNORECASE,
+)
+
+# ── Task / quick list capture patterns ────────────────────────────────────────
+_TASK_ADD_RE = re.compile(
+    r"^(?:please\s+)?(?:add|put)\s+(?P<item>.+?)\s+(?:to|on)\s+(?:my\s+|the\s+)?(?P<list>[a-z ]+?)(?:\s+list)?[.!?]*$"
+    r"|^(?:please\s+)?(?:remind\s+me\s+to|capture\s+task:?|add\s+task:?)\s+(?P<item2>.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+_TASK_DONE_RE = re.compile(
+    r"^(?:please\s+)?(?:check\s+off|complete|finish|mark\s+done|cross\s+off)\s+(?P<item>.+?)(?:\s+off(?:\s+my\s+list)?)?[.!?]*$"
+    r"|^(?:please\s+)?mark\s+(?P<item2>.+?)\s+(?:as\s+)?(?:done|complete|completed)[.!?]*$",
+    re.IGNORECASE,
+)
+_TASK_LIST_RE = re.compile(
+    r"^(?:what(?:'s| is)\s+on|read|show|list)\s+(?:my\s+|the\s+)?(?P<list>shopping|grocery|groceries|to-?do|tasks?)(?:\s+list)?[.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def parse_duration_seconds(text: str) -> float | None:
+    """Parse spoken durations like '5 minutes', '1 hour 15 minutes', '30 sec', 'a minute'."""
+    total = 0.0
+    matched = False
+    for m in _DURATION_PART_RE.finditer(text):
+        raw_num = m.group("num").lower()
+        val = float(_WORD_NUMBERS[raw_num]) if raw_num in _WORD_NUMBERS else float(raw_num)
+        unit = m.group("unit").lower()
+        if unit.startswith("h"):
+            total += val * 3600.0
+        elif unit.startswith("m"):
+            total += val * 60.0
+        else:
+            total += val
+        matched = True
+    return total if matched and total > 0 else None
+
+
+@dataclass
+class FastPathResult:
+    handled: bool
+    intent: str
+    reply: str
+    emotion: str = "happy"
+    data: dict[str, Any] = field(default_factory=dict)
+    elapsed_ms: float = 0.0
+
+
+class FastPathRouter:
+    """Deterministic sub-300ms intent router running ahead of the LLM."""
+
+    def __init__(
+        self,
+        ha: HomeAssistantClient,
+        timers: TimerManager,
+        tasks: TaskTracker,
+    ) -> None:
+        self.ha = ha
+        self.timers = timers
+        self.tasks = tasks
+
+    def try_handle(self, utterance: str, *, room_id: str = "default") -> FastPathResult | None:
+        """Attempt deterministic handling. Returns FastPathResult or None for LLM fallback."""
+        t0 = time.perf_counter()
+        text = " ".join((utterance or "").strip().split())
+        if not text:
+            return None
+        if _COMPOUND_RE.search(text):
+            return None
+
+        res = (
+            self._try_timer(text, room_id)
+            or self._try_light(text, room_id)
+            or self._try_climate(text, room_id)
+            or self._try_tasks(text, room_id)
+        )
+        if res is not None:
+            res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return res
+
+    # ── Lights ────────────────────────────────────────────────────────────────
+
+    def _try_light(self, text: str, room_id: str) -> FastPathResult | None:
+        m_dim = _LIGHT_DIM_RE.match(text)
+        if m_dim:
+            target = m_dim.group("target").strip()
+            pct = max(1, min(100, int(m_dim.group("pct"))))
+            ha_res = self.ha.control_light(target, True, brightness_pct=pct, default_area=room_id)
+            label = self._pretty_light_target(target, room_id)
+            if ha_res.get("ok"):
+                reply = f"Done. {label} set to {pct} percent."
+                emo = "happy"
+            else:
+                reply = f"I tried setting {label.lower()} to {pct} percent, but Home Assistant didn't answer."
+                emo = "confused"
+            return FastPathResult(True, "light_dim", reply, emo, {"ha": ha_res, "target": target, "brightness_pct": pct})
+
+        m = _LIGHT_ON_OFF_RE.match(text)
+        if not m:
+            return None
+        target = (m.group("target") or m.group("target2") or m.group("target3") or "").strip()
+        state = (m.group("state") or m.group("state2") or m.group("state3") or "").lower()
+        if not _LIGHT_KEYWORD_RE.search(target):
+            return None
+        on = state == "on"
+        ha_res = self.ha.control_light(target, on, default_area=room_id)
+        label = self._pretty_light_target(target, room_id)
+        word = "on" if on else "off"
+        if ha_res.get("ok"):
+            reply = f"{label} {'are' if label.lower().endswith('s') else 'is'} {word}."
+            emo = "happy"
+        elif not self.ha.configured:
+            reply = f"Home Assistant isn't set up yet, so I can't switch {label.lower()} {word}."
+            emo = "sad"
+        else:
+            reply = f"Home Assistant didn't respond when I tried turning {label.lower()} {word}."
+            emo = "confused"
+        return FastPathResult(True, f"light_{word}", reply, emo, {"ha": ha_res, "target": target, "on": on})
+
+    @staticmethod
+    def _pretty_light_target(target: str, room_id: str) -> str:
+        clean = re.sub(r"^(?:the|my)\s+", "", target.strip(), flags=re.IGNORECASE)
+        if clean.lower() in ("light", "lights"):
+            return f"{room_id.replace('_', ' ').title()} lights"
+        return clean[0].upper() + clean[1:]
+
+    # ── Climate ───────────────────────────────────────────────────────────────
+
+    def _try_climate(self, text: str, room_id: str) -> FastPathResult | None:
+        m = _CLIMATE_TEMP_RE.match(text)
+        if m:
+            target = (m.group("target") or "").strip()
+            temp = float(m.group("temp"))
+            ha_res = self.ha.set_climate(target, temperature=temp, default_area=room_id)
+            where = f"{target} " if target else ""
+            if ha_res.get("ok"):
+                reply = f"Got it. {where.capitalize()}thermostat set to {temp:g} degrees."
+                emo = "happy"
+            elif not self.ha.configured:
+                reply = "Home Assistant isn't configured yet, so I can't adjust the thermostat."
+                emo = "sad"
+            else:
+                reply = "Home Assistant didn't accept the temperature change."
+                emo = "confused"
+            return FastPathResult(True, "climate_temp", reply, emo, {"ha": ha_res, "temperature": temp, "target": target})
+
+        m2 = _CLIMATE_MODE_RE.match(text)
+        if m2:
+            if m2.group("state"):
+                state = m2.group("state").lower()
+                kind = m2.group("kind").lower()
+                target = (m2.group("target") or "").strip()
+                mode = "off" if state == "off" else ("cool" if "ac" in kind or "air" in kind else "heat")
+            else:
+                target = (m2.group("target2") or "").strip()
+                mode = m2.group("mode").lower()
+            ha_res = self.ha.set_climate(target, hvac_mode=mode, default_area=room_id)
+            if ha_res.get("ok"):
+                reply = f"Climate set to {mode}."
+                emo = "happy"
+            elif not self.ha.configured:
+                reply = "Home Assistant isn't configured yet, so I can't change the climate mode."
+                emo = "sad"
+            else:
+                reply = f"Home Assistant didn't respond to setting climate to {mode}."
+                emo = "confused"
+            return FastPathResult(True, "climate_mode", reply, emo, {"ha": ha_res, "hvac_mode": mode, "target": target})
+        return None
+
+    # ── Timers ────────────────────────────────────────────────────────────────
+
+    def _try_timer(self, text: str, room_id: str) -> FastPathResult | None:
+        m_start = _TIMER_START_RE.match(text)
+        if m_start:
+            body = m_start.group("body")
+            dur = parse_duration_seconds(body)
+            if dur is None:
+                return None
+            # Extract optional label after "called/named/for <label>" (excluding duration text)
+            stripped = _DURATION_PART_RE.sub("", body)
+            lbl_match = re.search(r"\b(?:called|named|for)\s+(?:the\s+)?([a-z0-9 ]{2,40})", stripped, re.IGNORECASE)
+            label = lbl_match.group(1).strip() if lbl_match else ""
+            if label.lower() in ("a", "an", "the", "timer", "me"):
+                label = ""
+            rec = self.timers.start_timer(dur, label=label, room_id=room_id)
+            pretty = format_duration(dur)
+            reply = f"Timer set for {pretty}" + (f" for {label}." if label else ".")
+            return FastPathResult(True, "timer_start", reply, "happy", {"timer": rec.to_dict()})
+
+        m_cancel = _TIMER_CANCEL_RE.match(text)
+        if m_cancel:
+            label = (m_cancel.group("label") or "").strip()
+            if label.lower() in ("all", "my", "the"):
+                label = ""
+            removed = self.timers.cancel_timer(label=label or None)
+            if not removed:
+                return FastPathResult(True, "timer_cancel", "There's no active timer to cancel.", "neutral", {"cancelled": []})
+            reply = f"Cancelled {removed[0].label}." if len(removed) == 1 else f"Cancelled {len(removed)} timers."
+            return FastPathResult(True, "timer_cancel", reply, "neutral", {"cancelled": [t.timer_id for t in removed]})
+
+        if _TIMER_STATUS_RE.match(text):
+            active = self.timers.active_timers()
+            if not active:
+                return FastPathResult(True, "timer_status", "No timers running right now.", "neutral", {"timers": []})
+            top = active[0]
+            reply = f"{format_duration(top.remaining_s())} left on your {top.label}."
+            return FastPathResult(True, "timer_status", reply, "neutral", {"timers": [t.to_dict() for t in active]})
+        return None
+
+    # ── Quick list / task capture ─────────────────────────────────────────────
+
+    def _try_tasks(self, text: str, room_id: str) -> FastPathResult | None:
+        m_add = _TASK_ADD_RE.match(text)
+        if m_add:
+            item = (m_add.group("item") or m_add.group("item2") or "").strip()
+            raw_list = (m_add.group("list") or "tasks").strip().lower()
+            if raw_list in ("shopping", "grocery", "groceries"):
+                list_name = "shopping"
+            elif raw_list in ("todo", "to-do", "to do", "task", "tasks"):
+                list_name = "tasks"
+            else:
+                list_name = raw_list
+            if not item:
+                return None
+            row = self.tasks.add_task(item, list_name=list_name, room_id=room_id)
+            ha_sync = self.ha.add_todo_item(item) if (list_name == "shopping" and self.ha.configured) else None
+            reply = f"Added {row['title']} to your {list_name} list."
+            return FastPathResult(True, "task_add", reply, "happy", {"task": row, "ha_sync": ha_sync})
+
+        m_done = _TASK_DONE_RE.match(text)
+        if m_done:
+            item = (m_done.group("item") or m_done.group("item2") or "").strip()
+            done = self.tasks.complete_task(item, room_id=room_id)
+            if done is None:
+                return FastPathResult(True, "task_complete", f"I couldn't find {item} on your open list.", "confused", {"found": False})
+            summary = self.tasks.momentum_summary()
+            reply = f"Checked off {done['title']}. That's {summary['completed_recent']} done today."
+            return FastPathResult(True, "task_complete", reply, "excited", {"task": done, "momentum": summary})
+
+        m_list = _TASK_LIST_RE.match(text)
+        if m_list:
+            raw_list = m_list.group("list").lower()
+            list_name = "shopping" if raw_list in ("shopping", "grocery", "groceries") else "tasks"
+            items = self.tasks.list_tasks(list_name=list_name)
+            if not items:
+                return FastPathResult(True, "task_list", f"Your {list_name} list is clear.", "happy", {"tasks": []})
+            names = ", ".join(t["title"] for t in items[:5])
+            extra = f" and {len(items) - 5} more" if len(items) > 5 else ""
+            reply = f"On your {list_name} list: {names}{extra}."
+            return FastPathResult(True, "task_list", reply, "neutral", {"tasks": items})
+        return None
