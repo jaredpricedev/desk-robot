@@ -177,6 +177,26 @@ _ANNOUNCE_RE = re.compile(
 )
 
 
+# ── Music & sleep sounds (brain/sound.py plays them) ─────────────────────────
+_PLAY_RE = re.compile(r"^(?:please\s+)?(?:play|put\s+on|start)\s+(?P<what>.+?)(?:\s+please)?[.!?]*$", re.IGNORECASE)
+_SOUND_STOP_RE = re.compile(
+    r"^(?:please\s+)?(?:stop|pause|turn\s+off|kill|end|cut)(?:\s+(?:the\s+|that\s+|this\s+)?"
+    r"(?P<what>music|radio|song|station|sounds?|sleep\s+sounds|noise|white\s+noise|rain(?:\s+sounds)?|"
+    r"ocean(?:\s+sounds)?|it|that))?(?:\s+please)?[.!?]*$",
+    re.IGNORECASE,
+)
+_SOUND_RESUME_RE = re.compile(r"^(?:please\s+)?(?:resume|unpause|continue|keep\s+playing)(?:\s+(?:the\s+)?(?:music|radio|sounds?))?[.!?]*$",
+                              re.IGNORECASE)
+_SOUND_VOLUME_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:turn|crank)\s+(?:it|this|that|the\s+(?:music|radio|sound|volume))\s+(?P<dir>up|down)|"
+    r"(?:make\s+(?:it|the\s+music)|music)\s+(?P<dir2>louder|quieter|softer)|(?:volume|music)\s+(?P<dir3>up|down)|"
+    r"(?P<dir4>louder|quieter|softer))(?:\s+please)?[.!?]*$",
+    re.IGNORECASE,
+)
+_SOUND_STATUS_RE = re.compile(r"^what(?:'s|\s+is)\s+(?:playing|this\s+(?:song|music|station)|(?:this\s+)?station)(?:\s+(?:now|right\s+now))?[?!.]*$",
+                              re.IGNORECASE)
+
+
 def parse_duration_seconds(text: str) -> float | None:
     """Parse spoken durations like '5 minutes', '1 hour 15 minutes', '30 sec', 'a minute'."""
     total = 0.0
@@ -218,6 +238,7 @@ class FastPathRouter:
         calendar: CalendarClient | None = None,
         memory: Any | None = None,
         announce_fn: Callable[[str, str], str] | None = None,
+        sound: Callable[[dict, str], dict] | None = None,
     ) -> None:
         self.ha = ha
         self.timers = timers
@@ -227,6 +248,7 @@ class FastPathRouter:
         self.calendar = calendar
         self.memory = memory
         self.announce_fn = announce_fn
+        self.sound = sound   # sound(command, room_id) -> result: plays music and sleep sounds (main.py)
 
     def try_handle(self, utterance: str, *, room_id: str = "default") -> FastPathResult | None:
         """Attempt deterministic handling. Returns FastPathResult or None for LLM fallback."""
@@ -240,6 +262,7 @@ class FastPathRouter:
         res = (
             self._try_timer(text, room_id)
             or self._try_reminder(text, room_id)
+            or self._try_sound(text, room_id)
             or self._try_weather_or_time(text)
             or self._try_calendar(text)
             or self._try_convert(text)
@@ -253,6 +276,87 @@ class FastPathRouter:
         if res is not None:
             res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return res
+
+    # ── Music & sleep sounds ──────────────────────────────────────────────────
+
+    def _try_sound(self, text: str, room_id: str) -> FastPathResult | None:
+        if self.sound is None:
+            return None
+        from . import sound as sound_names   # (no import cycle: sound.py doesn't import this)
+
+        m = _PLAY_RE.match(text)
+        if m:
+            what, seconds = m.group("what").strip(), None
+            night = re.search(r"\s+(?:all\s+night(?:\s+long)?|until\s+morning)$", what, re.IGNORECASE)
+            if night:
+                what, seconds = what[: night.start()], 9 * 3600.0
+            else:
+                cut = re.search(r"\s+for\s+(?P<dur>[a-z0-9 .-]+)$", what, re.IGNORECASE)
+                if cut and parse_duration_seconds(cut.group("dur")):
+                    what, seconds = what[: cut.start()], parse_duration_seconds(cut.group("dur"))
+            found = sound_names.resolve(what, self.stations())
+            if found is None:
+                return None   # a song, a game, "play it cool": not for us
+            kind, name = found
+            res = self.sound({"action": "play", "kind": kind, "name": name, "seconds": seconds}, room_id)
+            if not res.get("ok"):
+                why = {"no_speaker": "There's no speaker I can play that on right now.",
+                       "no_ffmpeg": "To play the radio through the robot I need ffmpeg installed on the computer."}
+                return FastPathResult(True, "sound_play", why.get(res.get("error"), "I couldn't start that."), "sad", res)
+            mins = (res.get("seconds") or 0) / 60
+            length = (f" for {format_duration(res['seconds'])}" if 0 < mins < 8 * 60 else
+                      (" all night" if mins else ""))
+            where = f" on the {res['where']}" if res.get("where") and res["where"] != "robot" else ""
+            what_now = f"{res['title'].lower()} sounds" if kind == "sleep" else res["title"]
+            return FastPathResult(True, "sound_play", f"Playing {what_now}{where}{length}.", "happy", res)
+
+        playing = None
+        if _SOUND_STOP_RE.match(text) or _SOUND_RESUME_RE.match(text) or _SOUND_VOLUME_RE.match(text) \
+                or _SOUND_STATUS_RE.match(text):
+            playing = self.sound({"action": "status"}, room_id)
+        else:
+            return None
+
+        m_stop = _SOUND_STOP_RE.match(text)
+        if m_stop:
+            what = (m_stop.group("what") or "").lower()
+            if not playing.get("ok") and what in ("", "it", "that"):
+                return None   # a bare "stop" with nothing playing: someone else's business (a timer, his talking)
+            res = self.sound({"action": "stop"}, room_id)
+            if not res.get("ok"):
+                return FastPathResult(True, "sound_stop", "Nothing's playing.", "neutral", res)
+            return FastPathResult(True, "sound_stop", "Stopped.", "neutral", {**res, "title": playing.get("title", "")})
+
+        if _SOUND_RESUME_RE.match(text):
+            res = self.sound({"action": "resume"}, room_id)
+            if not res.get("ok"):
+                return None if not re.search(r"music|radio|sound", text, re.IGNORECASE) else \
+                    FastPathResult(True, "sound_resume", "There's nothing to pick back up.", "neutral", res)
+            return FastPathResult(True, "sound_resume", f"Back to {res.get('title', 'the music')}.", "happy", res)
+
+        m_vol = _SOUND_VOLUME_RE.match(text)
+        if m_vol:
+            if not playing.get("ok"):
+                return None
+            way = next(g for g in (m_vol.group("dir"), m_vol.group("dir2"), m_vol.group("dir3"), m_vol.group("dir4")) if g)
+            up = way.lower() in ("up", "louder")
+            res = self.sound({"action": "volume", "delta": 0.15 if up else -0.15}, room_id)
+            pct = round(res.get("volume", 0) * 100)
+            return FastPathResult(True, "sound_volume", f"Music {'up' if up else 'down'} to {pct} percent.", "neutral", res)
+
+        if _SOUND_STATUS_RE.match(text):
+            if not playing.get("ok"):
+                return FastPathResult(True, "sound_status", "Nothing's playing right now.", "neutral", playing)
+            if playing.get("kind") == "sleep":
+                return FastPathResult(True, "sound_status", f"{playing['title']} sounds.", "neutral", playing)
+            return FastPathResult(True, "sound_status", f"That's {playing['title']}, from SomaFM radio."
+                                  if "somafm" in str(playing.get("url", "")) else f"That's {playing['title']}.",
+                                  "neutral", playing)
+        return None
+
+    def stations(self) -> dict:
+        from . import sound as sound_names
+        return sound_names.STATIONS
 
     # ── Conversions & Math ────────────────────────────────────────────────────
 

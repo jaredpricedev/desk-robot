@@ -95,6 +95,7 @@
       const c = this.context();
       if (c) this.next = c.currentTime + 0.15;
       soundPrompt();
+      music.duck();
     },
 
     push(buf) {
@@ -131,6 +132,7 @@
       this.ending = false;
       face.setTalking(false, 0);
       this.quietSince = performance.now();
+      music.duck();
       sendEnvelope("speak_done", {});
     },
 
@@ -142,6 +144,7 @@
       this.playing = false;
       this.ending = false;
       face.setTalking(false, 0);
+      music.duck();
     },
   };
 
@@ -228,6 +231,92 @@
     document.body.dataset.mic = mic.state;
     const label = document.getElementById("ws-status");
     if (label) label.title = `microphone: ${mic.state}`;
+  }
+
+  // ── Music and sleep sounds here (brain/sound.py): radio by its URL, sleep sounds as 0x04 frames like his voice.
+  // Quieter while he talks on this screen.
+  const music = {
+    audio: null,          // <audio> for a radio stream
+    gain: null,           // WebAudio gain for sleep sounds
+    next: 0,
+    rate: 16000,
+    level: 0.6,
+    now: null,
+
+    play(p) {
+      this.stop();
+      this.now = p;
+      this.level = typeof p.volume === "number" ? p.volume : this.level;
+      if (p.url) {
+        this.audio = new Audio(p.url);
+        this.audio.volume = this.target();
+        this.audio.play().catch((err) => { console.warn("radio:", err); soundPrompt(); });
+      } else {
+        const c = voice.context();
+        if (!c) return;
+        this.rate = p.rate || 16000;
+        this.gain = c.createGain();
+        this.gain.gain.value = this.target();
+        this.gain.connect(c.destination);
+        this.next = c.currentTime + 0.2;
+      }
+      renderNowPlaying();
+    },
+
+    push(buf) {
+      const c = voice.ctx;
+      if (!c || !this.gain) return;
+      const n = (buf.byteLength - 1) >> 1;
+      if (n <= 0) return;
+      const view = new DataView(buf, 1);
+      const samples = new Float32Array(n);
+      for (let i = 0; i < n; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+      const ab = c.createBuffer(1, n, this.rate);
+      ab.copyToChannel(samples, 0);
+      const src = c.createBufferSource();
+      src.buffer = ab;
+      src.connect(this.gain);
+      const at = Math.max(this.next, c.currentTime + 0.05);
+      src.start(at);
+      this.next = at + ab.duration;
+    },
+
+    target() {
+      return voice.playing ? this.level * 0.25 : this.level;   // ducked under his voice
+    },
+
+    duck() {
+      const v = this.target();
+      if (this.audio) this.audio.volume = v;
+      if (this.gain && voice.ctx) this.gain.gain.setTargetAtTime(v, voice.ctx.currentTime, 0.15);
+    },
+
+    setVolume(v) {
+      this.level = v;
+      this.duck();
+    },
+
+    stop() {
+      if (this.audio) {
+        this.audio.pause();
+        this.audio.removeAttribute("src");
+        this.audio.load();
+        this.audio = null;
+      }
+      if (this.gain) {
+        try { this.gain.disconnect(); } catch (_) { /* gone */ }
+        this.gain = null;
+      }
+      this.now = null;
+      renderNowPlaying();
+    },
+  };
+
+  function renderNowPlaying() {
+    const el = document.getElementById("now-playing");
+    if (!el) return;
+    el.hidden = !music.now;
+    el.textContent = music.now ? `♪ ${music.now.title}${music.now.kind === "sleep" ? " sounds" : ""}` : "";
   }
 
   // His eyes move with his voice: the loudness of what's playing, the way the robot's face does.
@@ -331,6 +420,7 @@
       if (typeof ev.data !== "string") {
         const head = new Uint8Array(ev.data, 0, 1)[0];
         if (head === 0x01) voice.push(ev.data);
+        else if (head === 0x04) music.push(ev.data);
         return;
       }
       let msg;
@@ -387,6 +477,12 @@
       if (typeof payload.tilt === "number") state.tilt = payload.tilt;
       document.body.classList.remove("room-asleep");
       renderPose();
+    } else if (type === "sound_play") {
+      music.play(payload);
+    } else if (type === "sound_stop") {
+      music.stop();
+    } else if (type === "sound_volume") {
+      if (typeof payload.volume === "number") music.setVolume(payload.volume);
     } else if (type === "speak_begin") {
       voice.begin(payload.rate);
     } else if (type === "speak_end") {
@@ -727,7 +823,7 @@
     }
   }
 
-  window.companion = { face, voice, mic, state };   // for the browser console
+  window.companion = { face, voice, mic, music, state };   // for the browser console
 
   bindDashboardControls();
   renderState();

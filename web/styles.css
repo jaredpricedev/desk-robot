@@ -426,3 +426,12 @@ input[type="text"], input[type="password"] {
   cursor: pointer;
   z-index: 10;
 }
+
+/* What's playing on this screen (music or sleep sounds) */
+.now-playing {
+  margin-top: 0.6rem;
+  font-size: 1rem;
+  letter-spacing: 0.04em;
+  opacity: 0.55;
+  text-align: center;
+}

@@ -78,6 +78,7 @@ from .stage_directions import emit_timed_choreography, parse_stage_directions
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
 from .screen_ears import ScreenEars
+from . import sound
 from .eyes import Eyes, resolve_web_asset, rotate_jpeg
 from .perception import Perception
 from .tracker import Tracker
@@ -134,6 +135,7 @@ fast_path_router = FastPathRouter(
     memory=memory_store,
     announce_fn=_announce_room_sync,
 )
+fast_path_router.sound = lambda cmd, room: _sound_request_sync(cmd, room)   # (defined further down)
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
 MAX_GREETING = 8
 MIN_TOKEN_LEN = 16
@@ -1240,6 +1242,7 @@ async def _broadcast_hub_state() -> None:
         "last_heard": eyes.last_heard,
         "last_said": eyes.last_said,
         "completed_recent": momentum["completed_recent"],
+        "sound": jukebox.status(),
     })
 
 
@@ -1572,6 +1575,108 @@ async def _answer_text_command(cmd_text: str, room_id: str) -> None:
         guest_modes.record_turn()
     await converse(cmd_text, interruptible=False)
     await _broadcast_hub_state()
+
+
+# ── Music and sleep sounds (brain/sound.py) ─────────────────────────────────────────────────────────────────────
+_voice_on = None   # where his voice is playing right now: "robot", a screen's websocket, "computer", or None
+
+
+class RobotSink(sound.Sink):
+    """The robot's speaker: the same frames as his voice, flagged as music so it keeps listening (firmware 0.5)."""
+
+    name = "robot"
+
+    async def start(self, playing, volume) -> None:
+        await send_to_robot({"type": "speak_begin", "bytes": 0, "music": True})
+
+    async def frame(self, pcm: bytes) -> None:
+        if robot_socket is not None:
+            await robot_socket.send(b"\x01" + pcm)
+
+    async def stop(self) -> None:
+        if _voice_on != "robot":   # his voice owns the speaker now: leave it be
+            await send_to_robot({"type": "abort_audio"})
+
+    def alive(self) -> bool:
+        return robot_socket is not None
+
+
+class ScreenSink(sound.Sink):
+    """A mirror's or dashboard's speaker (web/app.js): radio by its URL, sleep sounds as 0x04 frames. The page lowers
+    it while he talks there."""
+
+    plays_urls = True
+
+    def __init__(self, client) -> None:
+        self.client = client
+        self.name = f"{client.room_id.replace('_', ' ')} " + ("mirror" if client.device_type == "magic_mirror" else "screen")
+
+    async def start(self, playing, volume) -> None:
+        pcm = not (playing.kind == "radio")
+        await self.client.send_json(make_envelope("sound_play", self.client.room_id, {
+            **playing.to_dict(), "url": "" if pcm else playing.url, "pcm": pcm, "rate": sound.RATE, "volume": volume}))
+
+    async def frame(self, pcm: bytes) -> None:
+        await self.client.websocket.send(b"\x04" + pcm)
+
+    async def stop(self) -> None:
+        await self.client.send_json(make_envelope("sound_stop", self.client.room_id, {}))
+
+    async def volume(self, level: float) -> None:
+        await self.client.send_json(make_envelope("sound_volume", self.client.room_id, {"volume": level}))
+
+    def alive(self) -> bool:
+        return hub_registry.get_by_ws(self.client.websocket) is not None
+
+
+jukebox = sound.Jukebox(voice_busy=lambda sink: isinstance(sink, RobotSink) and _voice_on == "robot",
+                        on_change=lambda: _broadcast_hub_state())
+sound.STATIONS.update(config.RADIO_STATIONS)
+jukebox.volume = config.MUSIC_VOLUME
+
+
+def _sound_sink() -> sound.Sink | None:
+    """Where music goes: the screen you asked (or the room you're in, when the robot isn't there), else the robot."""
+    screen = speaker_screen()
+    if screen is not None:
+        return ScreenSink(screen)
+    if robot_socket is not None:
+        return RobotSink()
+    return None
+
+
+async def _sound_request(cmd: dict, room_id: str) -> dict:
+    """The fast path's music and sleep-sound commands (see FastPathRouter._try_sound)."""
+    action = cmd.get("action")
+    if action == "play":
+        sink = _sound_sink()
+        if sink is None:
+            return {"ok": False, "error": "no_speaker"}
+        kind, name = cmd["kind"], cmd["name"]
+        url = sound.STATIONS[name]["url"] if kind == "radio" else ""
+        if kind == "radio" and not sink.plays_urls and not sound.have_ffmpeg():
+            return {"ok": False, "error": "no_ffmpeg"}
+        seconds = cmd.get("seconds") or (config.SLEEP_SOUNDS_MINUTES * 60 if kind == "sleep" else 0)
+        await jukebox.play(sound.Playing(kind, name, url, time.time() + seconds if seconds else 0.0), sink)
+        return {"ok": True, **(jukebox.status() or {}), "seconds": seconds}
+    if action == "stop":
+        return {"ok": await jukebox.stop()}
+    if action == "resume":
+        ok = await jukebox.resume()
+        return {"ok": ok, **(jukebox.status() or {})}
+    if action == "volume":
+        if jukebox.now is None:
+            return {"ok": False}
+        return {"ok": True, "volume": await jukebox.set_volume(jukebox.volume + float(cmd.get("delta", 0)))}
+    status = jukebox.status()
+    return {"ok": status is not None, **(status or {})}
+
+
+def _sound_request_sync(cmd: dict, room_id: str) -> dict:
+    """For the fast path, which runs on a worker thread: do it on the event loop and wait for the answer."""
+    if main_loop is None or not main_loop.is_running():
+        return {"ok": False, "error": "no_speaker"}
+    return asyncio.run_coroutine_threadsafe(_sound_request(cmd, room_id), main_loop).result(timeout=15)
 
 
 async def _quick_answer(question: str, room_id: str, via: str = "") -> bool:
@@ -2027,15 +2132,20 @@ class SpokenReply:
         if body is not None:
             body.speaking(current_emotion)   # the reply's emotion is on his face by now
         playback_token = barge_in_controller.register_playback(self.abort_playback, room_id=hub_registry.active_room)
+        global _voice_on
         try:
             screen = speaker_screen()
             if screen is not None:
+                _voice_on = screen.websocket
                 await self._play_screen(first, screen)
             elif robot_socket is not None and speaker_out == "robot":
+                _voice_on = "robot"
                 await self._play_robot(first)
             else:
+                _voice_on = "computer"
                 await self._play_mac(first)
         finally:
+            _voice_on = None
             barge_in_controller.clear_playback(playback_token)
             if self.text:
                 eyes.last_said = self.text   # before the live track goes, so the page never flicks back

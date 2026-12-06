@@ -58,6 +58,7 @@ Mic mic;
 Camera camera;
 uint32_t nextTempMs = 0;
 volatile bool speakDonePending = false;  // set by the speaker task, sent from loop()
+bool musicPlaying = false;  // the speaker plays music or sleep sounds, not his voice: the mic stays on
 uint32_t slowestLoopMs = 0;              // longest pass of loop() during the last reply (reported with it)
 // While he talks the camera stream is thinned to this (8 fps), so sending pictures doesn't crowd out his voice
 // arriving over the same WiFi link. (It was 4 fps while the face was drawn in loop(); the face has its own task now.)
@@ -384,12 +385,14 @@ static void runCommand(String line) {
     }
   } else if (cmd == "speak_begin") {
     speaker.beginSpeech(static_cast<size_t>(arg.toInt()));
+    musicPlaying = arg.endsWith(" music");
     slowestLoopMs = 0;
     faceGapSpeechMs = 0;
   } else if (cmd == "speak_end") {
     speaker.endSpeech();
   } else if (cmd == "abort_audio") {
     speaker.abort();
+    musicPlaying = false;
     speakDonePending = false;
     brainMouthLevel = -1.0f;
     Serial.println(F("audio: aborted"));
@@ -1000,7 +1003,8 @@ void loop() {
     // messages a second would only compete with his voice for the WiFi link.
     static uint8_t frame[Mic::FRAME_BYTES];
     t0 = micros();
-    bool talking = speaker.speaking();
+    // Quiet while he talks (he'd hear himself), but not under music: "hey Rocky, stop the music" has to get through.
+    bool talking = speaker.speaking() && !musicPlaying;
     while (mic.nextFrame(frame)) {
       if (brainLink.connected() && !talking) brainLink.sendBinary(0x01, frame, sizeof(frame));
     }

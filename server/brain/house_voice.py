@@ -57,6 +57,14 @@ def _line(intent: str, data: dict[str, Any], plain: str, rng: random.Random) -> 
             f"Timer{for_}, {pretty}. Eridian very good at counting.",
             f"Yes. {pretty.capitalize()} on clock{for_}. I watch it.",
         ], rng)
+    if intent == "sound_play":
+        if data.get("kind") == "sleep":
+            return plain + _pick(intent, [" Sleep well. I keep watch.", " Is nice. Like Erid, but wet.",
+                                          " Human sleep good for human."], rng)
+        return plain + _pick(intent, [" Music, amaze.", " Good, good. I listen too.",
+                                      " Is not as good as Eridian music. Still good."], rng)
+    if intent == "sound_stop":
+        return _pick(intent, ["Stopped. Quiet now.", "Is off.", "Stopped."], rng)
     if intent == "timer_cancel":
         return _pick(intent, [f"{plain} Clock quiet now.", f"{plain} No more counting.", f"{plain} Is gone."], rng)
     if intent == "timer_status":
