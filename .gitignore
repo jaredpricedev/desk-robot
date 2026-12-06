@@ -22,6 +22,9 @@ server/routines.json
 server/models/*.task
 server/models/rfdetr_*.onnx
 server/models/siglip_*
+# Voice and face prints models (brain/people.py): downloaded on first use, checksum kept next to them
+server/models/voxceleb_resnet34_LM.onnx*
+server/models/face_recognition_sface_2021dec.onnx*
 
 # Face packs made in the dashboard (export one to share it)
 server/faces/custom/

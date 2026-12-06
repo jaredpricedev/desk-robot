@@ -210,6 +210,14 @@ HA_CALENDAR = os.environ.get("HA_CALENDAR", "")
 # "household" (only for a voice he knows as one of the household).
 UNLOCK_BY_VOICE = os.environ.get("UNLOCK_BY_VOICE", "never").strip().lower()
 
+# Who's talking (brain/people.py): he learns voices when people introduce themselves ("Rocky, my name is Sam") and
+# faces from the robot's camera, and keeps his memories per person. Both models download on first use (~30 MB).
+VOICE_ID = True
+FACE_ID = True
+# The household, by name (comma-separated, in server/.env): they count as household when they introduce themselves;
+# anyone else is a guest. The first person to introduce themselves is household too, and so is HUMAN_NAME.
+HOUSEHOLD = [n.strip() for n in os.environ.get("HOUSEHOLD", "").split(",") if n.strip()]
+
 # Routines ("good morning", "good night", "I'm leaving", "I'm home", and yours): brain/routines.py and
 # server/routines.json. He tells you how it went in his own words (one model call); False: a plain line, faster.
 ROUTINES_IN_HIS_WORDS = True

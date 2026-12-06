@@ -80,6 +80,7 @@ from .stage_directions import emit_timed_choreography, parse_stage_directions
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
 from .screen_ears import ScreenEars
+from .people import FaceModel, People, Speakers, VoiceModel, introduction
 from . import routines, sound
 from .eyes import Eyes, resolve_web_asset, rotate_jpeg
 from .perception import Perception
@@ -117,6 +118,12 @@ guest_modes = GuestModeManager()
 show_and_tell: ShowAndTellPipeline | None = None
 active_user_name: str = config.HUMAN_NAME
 speaker_role: str = "unknown"   # who's talking, as far as he can tell: "household", "guest" or "unknown"
+people_book = People(memory_store)   # voice and face prints of the people he knows (brain/people.py)
+speakers = Speakers(people_book, config.HUMAN_NAME, [*config.HOUSEHOLD, config.HUMAN_NAME])
+voice_model: VoiceModel | None = None
+face_model: FaceModel | None = None
+faces_seen: dict[str, float] = {}   # who his camera saw lately: name → when
+_turn_voice = None                  # the voice print of what's being answered, if there is one
 voice_backend: VoiceBackend | None = None
 
 
@@ -1402,11 +1409,137 @@ def where_note() -> str:
     return line
 
 
+GUEST = "a guest"   # what Speakers calls a voice it doesn't know
+_speaker_known = False   # this turn's speaker was recognized (or just introduced), not assumed
+
+
+def _face_here(within_s: float = 6.0) -> str | None:
+    """The one person his camera has just seen, if it saw exactly one it knows."""
+    now = time.time()
+    recent = [n for n, at in faces_seen.items() if now - at < within_s]
+    return recent[0] if len(recent) == 1 else None
+
+
+def _who_is_talking() -> None:
+    """Who said what he's answering: their voice if he knows it, else the face in front of him, else the person he
+    was just talking to, else the house's human. His memories (and the unlock rule) follow."""
+    global active_user_name, speaker_role, _speaker_known, _voice_known
+    turn = speakers.heard(_turn_voice)
+    name, role, how = turn.name, turn.role, f"voice {turn.score:.2f}" if _turn_voice is not None else "no voice print"
+    _speaker_known = turn.known
+    if turn.known and _turn_voice is not None and _turn_source is None and turn.name != GUEST:
+        _voice_known = (turn.name, time.time())   # on the robot's mic: the face in front of it may be theirs
+    if not turn.known and _turn_source is None and (face := _face_here()) is not None:
+        name, role, how, _speaker_known = face, "unknown", "face", True   # a face isn't proof enough to unlock a door
+    if name != active_user_name:
+        print(f"  (talking to {name}: {how})")
+    active_user_name, speaker_role = name, role
+
+
+def _speaker_label() -> str:
+    return active_user_name if speakers.active() else config.HUMAN_NAME
+
+
+def _said_by(question: str) -> str:
+    """What the model is given: with more than one person around, who said it (so his history and journal know)."""
+    if not speakers.active() or active_user_name == config.HUMAN_NAME:
+        return question
+    return f"[{active_user_name}] {question}"
+
+
+def _who_note() -> str:
+    """For the model: who is talking, when it isn't simply the house's human."""
+    if not speakers.active() or active_user_name == config.HUMAN_NAME:
+        return ""
+    if active_user_name == GUEST:
+        return (f"Who's talking: a voice you don't know (not {config.HUMAN_NAME}, as far as you can tell). Be your "
+                "usual self with them; ask their name if it fits. Their lines start with [a guest].")
+    return (f"Who's talking: {active_user_name}, not {config.HUMAN_NAME} (you know their voice). Their lines start "
+            f"with [{active_user_name}]; what you remember about them is above.")
+
+
+async def _introductions(said: str) -> bool:
+    """"My name is Sam", "who am I?", "learn my voice", "forget my voice": answered here. True if it was one."""
+    what = introduction(said, config.ROBOT_NAME.lower())
+    if what is None:
+        return False
+    global active_user_name, speaker_role
+    kind, name = what
+    ears_on = voice_model is not None
+    if kind == "name":
+        if name.lower() == config.ROBOT_NAME.lower():
+            return False
+        result = speakers.introduce(name, _turn_voice)
+        if result == "not_you":
+            line = f"(Someone just said they are {name}, but the voice is not {name}'s voice as you know it. Say so " \
+                   "kindly, in one short line: you won't mix up voices.)"
+            plain = f"You don't sound like {name} to me."
+        else:
+            active_user_name = name
+            speaker_role = "household" if (result == "known" and people_book.role(name) == "household") else "unknown"
+            if result == "new":
+                learning = (" Tell them to keep talking for a bit so you learn their voice." if ears_on else "")
+                line = f"({name} just introduced themselves to you for the first time. Greet them by name in one " \
+                       f"or two short lines.{learning})"
+                plain = f"Nice to meet you, {name}." + (" Keep talking so I learn your voice." if ears_on else "")
+            elif result == "again":
+                line = f"({name}, someone you know, said their name. Greet them in one short line.)"
+                plain = f"Hi, {name}."
+            else:
+                line = f"({name} said their name and it is their voice. Greet them in one short line.)"
+                plain = f"Hi, {name}. I know your voice."
+        print(f"  (introduction: {name}: {result})")
+    elif kind == "who":
+        if not speakers.active():
+            line = f"(Someone asked who they are. You don't know anyone's voice yet; you assume {config.HUMAN_NAME}. " \
+                   "Say so in one short line, and that they can tell you their name.)"
+            plain = f"I think you're {config.HUMAN_NAME}, but I don't know voices yet. Tell me your name."
+        elif _speaker_known and active_user_name != GUEST:
+            line = f"(Someone asked who they are. You know them: {active_user_name}. Say so in one short line.)"
+            plain = f"You're {active_user_name}."
+        elif active_user_name == GUEST:
+            line = "(Someone asked who they are. You don't know their voice. Say so, and ask their name, in one line.)"
+            plain = "I don't know your voice yet. What's your name?"
+        else:
+            line = "(Someone asked who they are, too briefly for you to tell by voice. Ask them to say a whole " \
+                   "sentence, in one short line.)"
+            plain = "Say a whole sentence and I'll tell you."
+    elif kind == "learn":
+        if not ears_on:
+            line = "(Someone asked you to learn their voice, but voice recognition is off. Say so in one line.)"
+            plain = "My voice memory is off right now."
+        elif active_user_name == GUEST or not _speaker_known:
+            line = "(Someone asked you to learn their voice. Ask them their name first, in one short line.)"
+            plain = "Tell me your name first: say \"my name is\" and your name."
+        else:
+            speakers.enrolling = (active_user_name, time.time() + 300, 4)
+            line = f"({active_user_name} asked you to learn their voice. Tell them to keep talking to you for a bit, " \
+                   "in one short line.)"
+            plain = "Keep talking to me for a bit and I'll learn it."
+    else:   # forget
+        if active_user_name == GUEST or not _speaker_known or not people_book.count(active_user_name, "voice") \
+                and not people_book.count(active_user_name, "face"):
+            line = "(Someone asked you to forget their voice; you don't know it. Say so in one short line.)"
+            plain = "I don't know your voice."
+        else:
+            n = people_book.forget(active_user_name)
+            speakers.current = None
+            print(f"  (forgot {n} prints of {active_user_name})")
+            line = f"(You just forgot {active_user_name}'s voice and face, as they asked. Say so in one short line.)"
+            plain = f"Done: I've forgotten your voice and face, {active_user_name}."
+    if config.ROUTINES_IN_HIS_WORDS and brain is not None:
+        await converse(line + " Use no abilities.", interruptible=False)
+    else:
+        await say(plain)
+    return True
+
+
 def _human_spoke() -> None:
     """Someone talked to him: count it for the relationship, and note a first talk today or a milestone for his
     hello. The note waits for a reply from the model: a quick "lights on" first thing doesn't use it up."""
     global _hello_due, _last_human_at, _sent_to_sleep
     _sent_to_sleep = False
+    _who_is_talking()
     if _turn_source is not None:   # you're where you asked: timers and unprompted lines follow you there
         hub_registry.set_active_room(_turn_source[0])
     elif (robot := hub_registry.active_robot()) is not None:
@@ -1414,6 +1547,8 @@ def _human_spoke() -> None:
     if _hello_due is not None and time.time() - _last_human_at > 4 * 3600:
         _hello_due = None   # an old one: the moment has passed
     _last_human_at = time.time()
+    if active_user_name == GUEST:
+        return   # someone he doesn't know: no relationship to count
     try:
         info = memory_store.note_talk(active_user_name)
     except Exception as e:   # his memory isn't worth a dropped question
@@ -1518,7 +1653,7 @@ _weather_checked = 0.0
 
 async def initiative_tick(now: float | None = None) -> str | None:
     """One look at whether something is worth a word. Returns what he spoke up about, or None."""
-    global _weather_checked
+    global _weather_checked, active_user_name
     now = time.time() if now is None else now
     s = _initiative_state(now)
     away = speaking_up.arrival(s.present, now)
@@ -1527,6 +1662,10 @@ async def initiative_tick(now: float | None = None) -> str | None:
         weather, next_event = await asyncio.to_thread(_morning_brief) if first else ("", "")
         if first:
             speaking_up.mark_greeted(now)
+        who = _face_here(15)
+        if who is not None and who != active_user_name:   # he saw who came in
+            print(f"  (that's {who})")
+            active_user_name = who
         await _speak_up("arrival", initiative.arrival_prompt(active_user_name, away, first, weather, next_event))
         return "arrival"
     if s.present and speaking_up.may("follow_up", s):
@@ -1568,6 +1707,9 @@ def _build_brain_context() -> str:
             today_note=_today_note(),
         )
     ]
+    who = _who_note()
+    if who:
+        parts.append(who)
     guest_overlay = guest_modes.prompt_overlay()
     if guest_overlay:
         parts.append(guest_overlay)
@@ -1589,11 +1731,13 @@ async def _answer_text_command(cmd_text: str, room_id: str) -> None:
     _human_spoke()
     for event in events_in_words(cmd_text):
         feel(event)
+    if await _introductions(cmd_text):
+        return
     if await _quick_answer(cmd_text, room_id, via="web/"):
         return
     if guest_modes.active_mode:
         guest_modes.record_turn()
-    await converse(cmd_text, interruptible=False)
+    await converse(_said_by(cmd_text), interruptible=False)
     await _broadcast_hub_state()
 
 
@@ -2910,15 +3054,16 @@ def _screen_hears(websocket, client, pcm: bytes) -> None:
     loop = asyncio.get_running_loop()
     name = f"{client.device_type}[{client.room_id}]"
 
-    def heard_there(text: str, t0: float, t1: float) -> None:   # on the event loop
+    def heard_there(text: str, t0: float, t1: float, voice=None) -> None:   # on the event loop
         now = hub_registry.get_by_ws(websocket)   # its room as it is now (a page can move rooms)
         if now is not None:
-            heard.put_nowait((text, t0, t1, time.time(), (now.room_id, now.device_type)))
+            heard.put_nowait((text, t0, t1, time.time(), (now.room_id, now.device_type), voice))
 
     def make() -> ScreenEars:
         return ScreenEars(name, ears.transcriber, ears.muted,
-                          on_utterance=lambda text, t0, t1: loop.call_soon_threadsafe(heard_there, text, t0, t1),
-                          on_speech_start=lambda: loop.call_soon_threadsafe(speech_began))
+                          on_utterance=lambda text, t0, t1, *v: loop.call_soon_threadsafe(heard_there, text, t0, t1, *v),
+                          on_speech_start=lambda: loop.call_soon_threadsafe(speech_began),
+                          voiceprint=voice_model.embed if voice_model is not None else None)
 
     def ready(fut: asyncio.Future) -> None:
         try:
@@ -2945,8 +3090,8 @@ async def start_listening() -> None:
         ears = await loop.run_in_executor(
             None,
             lambda: Ears(
-                on_utterance=lambda text, t0, t1: loop.call_soon_threadsafe(
-                    heard.put_nowait, (text, t0, t1, time.time())
+                on_utterance=lambda text, t0, t1, *v: loop.call_soon_threadsafe(
+                    heard.put_nowait, (text, t0, t1, time.time(), None, *v)
                 ),
                 on_speech_start=lambda: loop.call_soon_threadsafe(speech_began),
                 on_turn_end=lambda: loop.call_soon_threadsafe(turn_ended),
@@ -2970,6 +3115,80 @@ async def start_listening() -> None:
         print(f"(\"{ears.device_missing}\" isn't plugged in: listening on the default input until it is)")
     pick_mic_source()
     await update_robot_mic()
+    if config.VOICE_ID:
+        asyncio.create_task(_load_voice_model())
+
+
+async def _load_voice_model() -> None:
+    """Voices: loaded after listening starts (the first time it downloads ~26 MB), so it doesn't hold him up."""
+    global voice_model
+    if voice_model is None:
+        try:
+            voice_model = await asyncio.to_thread(VoiceModel)
+        except Exception as e:
+            print(f"(voice recognition off: {e})")
+            return
+    if ears is not None:
+        ears.voiceprint = voice_model.embed
+    for e in screen_ears.values():
+        if isinstance(e, ScreenEars):
+            e.voiceprint = voice_model.embed
+    known = people_book.names("voice")
+    print("voice recognition: on — " + (f"knows {', '.join(known)}" if known else
+                                        f"say \"{config.ROBOT_NAME}, my name is ...\" to be known"))
+
+
+_face_learned: dict[str, float] = {}   # name → when a face print was last added (at most one every 30 s)
+_voice_known: tuple[str, float] = ("", 0.0)   # the last person known by voice on the robot's own mic, and when
+
+
+def _note_faces(found: list, now: float) -> list[str]:
+    """Faces the camera sees: who they are, and, when one face is in view just as someone he knows by voice is
+    talking to the robot, that face is theirs. Returns the names seen."""
+    names = []
+    for _box, vec in found:
+        m = people_book.match("face", vec)
+        if m.name is not None:
+            names.append(m.name)
+            faces_seen[m.name] = now
+            if m.learn and now - _face_learned.get(m.name, 0) > 30:
+                people_book.add(m.name, "face", vec)
+                _face_learned[m.name] = now
+    who, at = _voice_known
+    if len(found) == 1 and who and now - at < 8 and now - _face_learned.get(who, 0) > 30:
+        m = people_book.match("face", found[0][1])
+        if m.name in (None, who):   # nobody else's face
+            people_book.add(who, "face", found[0][1])
+            _face_learned[who] = now
+            faces_seen[who] = now
+            if who not in names:
+                names.append(who)
+                print(f"  (learned a look at {who}'s face)")
+    return names
+
+
+async def faces_loop() -> None:
+    """Every few seconds, who's in front of the robot's camera (brain/people.py)."""
+    global face_model
+    if not config.FACE_ID:
+        return
+    while True:
+        await asyncio.sleep(3)
+        jpeg = eyes.latest()
+        if jpeg is None or hub_registry.active_robot() is None:
+            continue
+        if face_model is None:
+            try:
+                face_model = await asyncio.to_thread(FaceModel)
+            except Exception as e:
+                print(f"(face recognition off: {e})")
+                return
+            print("face recognition: on")
+        try:
+            found = await asyncio.to_thread(face_model.embed, jpeg)
+            await asyncio.to_thread(_note_faces, found, time.time())
+        except Exception as e:
+            print(f"  (face check failed: {e})")
 
 
 def stop_listening() -> None:
@@ -3029,7 +3248,7 @@ async def voice_loop() -> None:
     """Turns what the ears hear into conversations. A bug in one turn must
     not kill the loop (then nothing you say would get through), so each turn
     is guarded."""
-    global _turn_source
+    global _turn_source, _turn_voice
     while True:
         item = await heard.get()
         source = item[4] if len(item) > 4 else None
@@ -3037,6 +3256,7 @@ async def voice_loop() -> None:
             print(f"(heard that in two rooms; once is enough: {item[0]})")
             continue
         _turn_source = source   # where it was asked: the answer goes there
+        _turn_voice = item[5] if len(item) > 5 else None   # who asked, if the clip was long enough to tell
         try:
             await _handle_heard(item[:4])
         except Exception as e:
@@ -3045,6 +3265,7 @@ async def voice_loop() -> None:
             print(f"(voice loop error, ignoring that turn: {e})")
         finally:
             _turn_source = None
+            _turn_voice = None
 
 
 _last_heard_line: tuple[str, tuple | None, float] = ("", None, 0.0)
@@ -3078,9 +3299,9 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
     if not woke and started_at >= awake_until:
         print(f"(heard, ignoring: {text})")
         return
-    print(f"{config.HUMAN_NAME}: {text}")
-    eyes.last_heard = text
     _human_spoke()
+    print(f"{_speaker_label()}: {text}")
+    eyes.last_heard = text
     if woke and started_at >= awake_until:
         feel("woken")
     for event in events_in_words(question):
@@ -3147,18 +3368,20 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         await say(lines["wake"])
         awake_until = time.time() + config.AWAKE_SECONDS
         return
+    if await _introductions(question):
+        return
     # Phase 2 Fast Path: intercept deterministic smart-home, timer, and quick list commands (<300ms, no LLM call).
     active_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
     if await _quick_answer(question, active_room):
         return
-    finished = await converse(question, ended_at, heard_at)
+    finished = await converse(_said_by(question), ended_at, heard_at)
     while not finished:
         # He was cut off while thinking: wait for the rest of the sentence
         # and answer the whole thing once.
         item = await _next_heard()
         if item is None:
             print("  (didn't catch the rest — answering what I heard)")
-            finished = await converse(question)
+            finished = await converse(_said_by(question))
             continue
         text, started_at, ended_at, heard_at = item
         _, more = strip_wake_word(text)
@@ -3166,7 +3389,7 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         question = f"{question} {more}".strip()
         eyes.last_heard = question
         awake_until = time.time() + config.AWAKE_SECONDS
-        finished = await converse(question, ended_at, heard_at)
+        finished = await converse(_said_by(question), ended_at, heard_at)
 
 
 async def console_loop() -> None:
@@ -3264,6 +3487,7 @@ async def main() -> None:
         journal_task = asyncio.create_task(journal_loop())
         initiative_task = asyncio.create_task(initiative_loop())
         screens_task = asyncio.create_task(screens_loop())
+        faces_task = asyncio.create_task(faces_loop())
         if config.LISTEN_ON_START:
             await start_listening()
         try:
@@ -3284,6 +3508,7 @@ async def main() -> None:
             journal_task.cancel()
             initiative_task.cancel()
             screens_task.cancel()
+            faces_task.cancel()
             if ears is not None:
                 stop_listening()
 

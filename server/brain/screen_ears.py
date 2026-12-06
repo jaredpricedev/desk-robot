@@ -17,7 +17,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from .ears import TRANSCRIBE_LOCK, HighPass, Segmenter
+from .ears import TRANSCRIBE_LOCK, HighPass, Segmenter, voice_of
 from .turn import SileroVAD, SmartTurn
 
 
@@ -27,11 +27,12 @@ class ScreenEars:
     def __init__(self, name: str, transcriber, muted: threading.Event,
                  on_utterance: Callable[[str, float, float], None],
                  on_speech_start: Callable[[], None] | None = None,
-                 segmenter: Segmenter | None = None) -> None:
+                 segmenter: Segmenter | None = None, voiceprint=None) -> None:
         self.name = name
         self.transcriber = transcriber
         self.muted = muted
         self.on_utterance = on_utterance
+        self.voiceprint = voiceprint   # who said it (brain/people.py), if set
         self.level = 0.0
         self._highpass = HighPass()
         self._segmenter = segmenter or Segmenter(SileroVAD(), SmartTurn(), on_speech_start)
@@ -78,4 +79,5 @@ class ScreenEars:
                 text = self.transcriber.transcribe(utterance)
             print(f"  ({self.name} heard a turn: {seg.last_decision}; transcribed in {time.time() - t0:.2f}s)")
             if text:
-                self.on_utterance(text, seg.started_at, seg.ended_at)
+                voice = voice_of(self.voiceprint, utterance)
+                self.on_utterance(text, seg.started_at, seg.ended_at, *([voice] if voice is not None else []))
