@@ -27,6 +27,12 @@ Software and firmware 0.5.0:
   sass and strictness about focus, and it settles back over time, his
   energy following the time of day. It colors how he talks, how often his
   eyes react and how much his head sways, and the dashboard shows it.
+- Every emotion has three looks now, and he picks a different one from last
+  time each time he shows it: crescent, bright or squeezed for happy,
+  droopy, puppy or slanted for sad, and so on. Face packs can give an
+  emotion up to four looks ("variants"). The Faces tab shows them and lets
+  you add and edit them in your own packs, and the robot and the web faces
+  always show the same one.
 - Rocky's face is just eyes now: no mouth. They stretch a little with his
   voice instead.
 

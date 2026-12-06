@@ -157,6 +157,37 @@ ROBOT_AUDIO_AHEAD_S = 2.0
 
 # What the live-view console shows and can change (see console_state / console_command).
 current_emotion = "neutral"
+current_variant = 0   # which of the emotion's looks is showing (faces.py variants)
+_last_look: dict[str, int] = {}             # the look each emotion had last time
+_look_counts: tuple[str, dict[str, int]] | None = None   # (pack id, emotion: how many looks) for the pack in use
+
+
+def look_counts() -> dict[str, int]:
+    """How many looks each emotion has in the face pack in use."""
+    global _look_counts
+    pack_id = current_settings["face"]["pack"]
+    if _look_counts is None or _look_counts[0] != pack_id:
+        _, pack = faces.load_or_default(pack_id)
+        _look_counts = (pack_id, {e: faces.look_count(pack, e) for e in config.EMOTIONS})
+    return _look_counts[1]
+
+
+def choose_look(name: str) -> int:
+    """He's about to show emotion `name`: which of its looks. The same emotion again keeps the look it has; a new one
+    gets any of its looks but the one it had last time. The robot and the web faces are all told the same."""
+    global current_emotion, current_variant
+    n = look_counts().get(name, 1)
+    if name == current_emotion and current_variant < n:
+        v = current_variant
+    elif n > 1:
+        v = random.randrange(n - 1)
+        if v >= _last_look.get(name, 0):
+            v += 1
+    else:
+        v = 0
+    _last_look[name] = v
+    current_emotion, current_variant = name, v
+    return v
 speaker_volume = 0.7        # mirrors firmware SPEAKER_VOLUME until changed here
 speaker_out = config.SPEAKER_OUT   # "robot" or "computer"; the live view can switch it
 thinking = False            # a reply is being composed (before it's spoken)
@@ -175,16 +206,19 @@ VOICE_TUNABLE = {           # speaker tuning the console may change live (mouth.
 
 
 async def send_to_robot(payload: dict) -> bool:
-    global current_emotion
+    global current_emotion, current_variant
     kind = payload.get("type")
     room = hub_registry.active_room or config.DEFAULT_ROOM_ID
     web_sent = 0
     if kind == "emotion":
-        current_emotion = payload.get("name", current_emotion)
+        name = payload.get("name", current_emotion)
+        v = payload["v"] if isinstance(payload.get("v"), int) else choose_look(name)
+        current_emotion, current_variant = name, v
+        payload = {**payload, "v": v}
         if body is not None:
             body.feel(current_emotion)
         web_sent = await hub_registry.broadcast(
-            make_envelope("choreography", room, {"emo": current_emotion}),
+            make_envelope("choreography", room, {"emo": current_emotion, "v": v}),
             device_types={"magic_mirror", "dashboard"},
         )
     # Where the head was last sent, whoever sent it (the dashboard's sliders, `look`, tracking, a dance, body
@@ -434,7 +468,7 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                 continue
 
             if ev_type == "vad_end":
-                await reflex_dispatcher.dispatch_vad_end(msg_room)
+                await reflex_dispatcher.dispatch_vad_end(msg_room, v=choose_look("thinking"))
                 if client.device_type == "desk_robot":
                     asyncio.ensure_future(request_snapshot(force=True))
                 continue
@@ -1114,6 +1148,7 @@ async def _broadcast_hub_state() -> None:
         "presence": presence_manager.snapshot(),
         "mood": mood.snapshot(),
         "emotion": current_emotion,
+        "variant": current_variant,
         "last_heard": eyes.last_heard,
         "last_said": eyes.last_said,
         "completed_recent": momentum["completed_recent"],
@@ -1380,6 +1415,8 @@ async def mic_watch() -> None:
 
 async def send_face_pack() -> None:
     """The face pack picked in the dashboard (Rocky's own if it's missing); the robot keeps it in flash."""
+    global _look_counts
+    _look_counts = None   # it may have changed: count its looks again
     _, pack = faces.load_or_default(current_settings["face"]["pack"])
     await send_to_robot(faces.robot_message(pack))
 
@@ -1587,6 +1624,9 @@ class SpokenReply:
                 spoken_sentence, cues = parse_stage_directions(sentence)
                 if any("trick" in c.payload for c in cues):
                     self.tagged = True
+                for c in cues:   # an [emo:...] tag: the same look on the robot and the web faces
+                    if "emo" in c.payload and c.payload["emo"] in config.EMOTIONS and "v" not in c.payload:
+                        c.payload["v"] = choose_look(c.payload["emo"])
                 if cues:
                     target_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
                     est_dur = max(0.3, len(spoken_sentence.split()) * 0.35)
@@ -1854,7 +1894,7 @@ def turn_ended() -> None:
     if _listening_trick:
         _listening_trick = False
         asyncio.ensure_future(play_trick("stop"))
-    asyncio.ensure_future(reflex_dispatcher.dispatch_vad_end(hub_registry.active_room))
+    asyncio.ensure_future(reflex_dispatcher.dispatch_vad_end(hub_registry.active_room, v=choose_look("thinking")))
     asyncio.ensure_future(request_snapshot(force=True))
 
 
@@ -2083,6 +2123,7 @@ def console_state() -> dict:
         "awake": now < awake_until,
         "awake_for": max(0.0, awake_until - now),
         "emotion": current_emotion,
+        "variant": current_variant,
         "emotions": config.EMOTIONS,
         "mood": mood.snapshot(),
         "notices": perception.summary() if perception is not None and config.PERCEPTION else None,
@@ -2133,13 +2174,16 @@ async def _console_command(action: str, payload: dict) -> dict:
         name = payload.get("emotion") or "neutral"
         if name not in config.EMOTIONS:
             raise ValueError(f"emotions: {', '.join(config.EMOTIONS)}")
+        look = int(payload.get("variant") or 0)
+        if not 0 <= look < faces.look_count(pack, name):
+            raise ValueError(f"{name} has {faces.look_count(pack, name)} looks")
         if robot_socket is None:
             raise ValueError("the robot isn't connected")
         if time.time() >= awake_until:
             awake_until = time.time() + config.AWAKE_SECONDS
             await wake_up()
         await send_to_robot(faces.robot_message(pack, save=False))
-        await send_to_robot({"type": "emotion", "name": name})
+        await send_to_robot({"type": "emotion", "name": name, "v": look})
     elif action == "face_restore":
         await send_face_pack()
     elif action == "trick":

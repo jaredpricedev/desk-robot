@@ -298,6 +298,10 @@
   .set ~ .set { border-top: 1px dashed var(--line); }
   .set > .k, .set > label.k, .set > legend.k { padding: 0; margin-bottom: 2px; }
   .choices { display: flex; gap: 8px; flex-wrap: wrap; }
+  .looks { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+  .looks .hint { flex-basis: 100%; margin: 0; }
+  .lookbtns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .lookbtn[aria-pressed="true"] { --bg: var(--amber); --fg: var(--void); }
   .choices label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; padding: 6px 12px 6px 9px; border: 1px solid var(--line);
                    border-radius: 999px; background: var(--well); transition: border-color .15s, background .15s; }
   .choices label:hover { border-color: var(--line-strong); }
@@ -920,6 +924,12 @@
           <div class="pinned">
             <h2 class="label"><span id="seltitle">Neutral</span><span class="saved" id="facesaved"></span></h2>
             <canvas class="oled" id="bigface" width="128" height="64" role="img" aria-label="the selected face"></canvas>
+            <div class="looks" id="lookrow" hidden>
+              <div class="lookbtns" id="lookbtns" role="group" aria-label="this emotion's looks"></div>
+              <button type="button" id="lookadd">Add a look</button>
+              <button type="button" id="lookdel">Remove this look</button>
+              <p class="hint">Each time he shows this emotion he picks one of its looks, never the same one twice in a row.</p>
+            </div>
             <div class="row" style="margin-top:12px">
               <button type="button" id="tryon">Show on <span data-robot-name>{name}</span></button>
               <label class="check"><input type="checkbox" id="livemirror"> Mirror edits on <span data-robot-name>{name}</span></label>
@@ -993,6 +1003,7 @@ const FaceKit = (() => {
   const rnd = (a, b) => a + Math.floor(Math.random() * (b - a));   // as Arduino's random(a, b)
   const approach = (c, t, f) => c + (t - c) * f;
   const fl = Math.floor;
+  const MAX_VARIANTS = 3;   // looks besides the main one (face.h kMaxLooks - 1)
   let fallback = null;   // Rocky's pack, resolved: what the robot uses for anything a pack leaves out
 
   function readEye(o, base) {
@@ -1007,23 +1018,29 @@ const FaceKit = (() => {
       name: p.name || "unnamed", gap: clamp(p.gap ?? 16, 0, 60), y: clamp(p.y ?? 0, -20, 20),
       cyclops: !!p.cyclops, outline: !!p.outline, glint: p.glint !== false,
       mouth: p.mouth === "always" ? 1 : p.mouth === "never" ? 2 : 0,
-      asleep: readEye(p.asleep, fb ? fb.asleep : { ...EYE_DEF, w: 30, h: 3, rt: 1, rb: 1 }), looks: {},
+      asleep: readEye(p.asleep, fb ? fb.asleep : { ...EYE_DEF, w: 30, h: 3, rt: 1, rb: 1 }), looks: {}, lookList: {},
     };
     for (const name of emotions) {
       const e = p.emotions && p.emotions[name];
       if (!e) {
-        r.looks[name] = fb && fb.looks[name] ? fb.looks[name]
-          : { l: { ...EYE_DEF }, r: { ...EYE_DEF }, gazeX: 0, gazeY: 0, pop: 0.12, smile: 0, fx: new Set() };
-        continue;
+        r.lookList[name] = fb && fb.lookList[name] ? fb.lookList[name]
+          : [{ l: { ...EYE_DEF }, r: { ...EYE_DEF }, gazeX: 0, gazeY: 0, pop: 0.12, smile: 0, fx: new Set() }];
+      } else {
+        r.lookList[name] = [readLook(e, null)].concat((Array.isArray(e.variants) ? e.variants : []).slice(0, MAX_VARIANTS).map(v => readLook(e, v)));
       }
-      const l = readEye(e, EYE_DEF);
-      r.looks[name] = {
-        l, r: readEye(e.right, l), pop: clamp(e.pop ?? 0.12, 0, 0.6), smile: clamp(e.smile ?? 0, -6, 6),
-        gazeX: clamp((e.gaze || [])[0] ?? 0, -20, 20), gazeY: clamp((e.gaze || [])[1] ?? 0, -20, 20),
-        fx: new Set(e.fx || []),
-      };
+      r.looks[name] = r.lookList[name][0];   // the main look
     }
     return r;
+  }
+  // One of an emotion's looks (face.cpp readLook): the main one (v null), or a variant, which lists only what it
+  // changes ("right" and "fx" whole).
+  function readLook(e, v) {
+    const pick = k => (v && v[k] != null ? v[k] : e[k]);
+    const l = readEye(v, readEye(e, EYE_DEF)), gaze = pick("gaze") || [];
+    return {
+      l, r: readEye(pick("right"), l), pop: clamp(pick("pop") ?? 0.12, 0, 0.6), smile: clamp(pick("smile") ?? 0, -6, 6),
+      gazeX: clamp(gaze[0] ?? 0, -20, 20), gazeY: clamp(gaze[1] ?? 0, -20, 20), fx: new Set(pick("fx") || []),
+    };
   }
 
   function morph(c, t, f) { for (const k of EYE_KEYS) c[k] = approach(c[k], t[k], f); }
@@ -1052,9 +1069,9 @@ const FaceKit = (() => {
   }
 
   class Sim {
-    constructor(pack, emotion = "neutral", now = performance.now()) {
+    constructor(pack, emotion = "neutral", now = performance.now(), variant = 0) {
       this.pack = pack; this.buf = new Uint8Array(W * H);
-      this.emotion = null; this.idle = true; this.still = false; this.asleep = false;
+      this.emotion = null; this.variant = 0; this.lastLook = {}; this.idle = true; this.still = false; this.asleep = false;
       this.talking = false; this.mouthLevel = 0; this.mouth = 0;
       this.blink = 0; this.blinkClosing = false;
       this.gazeX = 0; this.gazeY = 0; this.gtx = 0; this.gty = 0;
@@ -1066,23 +1083,33 @@ const FaceKit = (() => {
       this.nextBlink = now + rnd(800, 4000); this.nextSaccade = now + rnd(500, 2500); this.nextSquint = now + rnd(4000, 12000);
       this.nextTear = 0; this.nextDot = 0; this.nextHeart = 0; this.nextZed = now + 800; this.nextTwitch = now + rnd(5000, 9000);
       this.since = now;
-      this.setEmotion(emotion, now);
-      const look = pack.looks[emotion];
+      this.setEmotion(emotion, now, variant);
+      const look = this.look;
       this.curL = { ...look.l }; this.curR = { ...look.r }; this.smile = look.smile; this.pop = 0;
     }
     setPack(pack, now = performance.now()) {
       this.pack = pack;
-      const e = this.emotion; this.emotion = null; this.setEmotion(e, now);
-      if (this.still) this.setStill(e, now);
+      const e = this.emotion, v = this.variant; this.emotion = null; this.setEmotion(e, now, v);
+      if (this.still) this.setStill(e, now, this.variant);
     }
-    setEmotion(e, now = performance.now()) {
+    get look() { const list = this.pack.lookList[this.emotion]; return list[this.variant] || list[0]; }
+    // v: which of its looks (0 = the main one); none = one at random but not last time's, or the one it has if it's
+    // the emotion showing already (Face::setEmotion).
+    setEmotion(e, now = performance.now(), v) {
+      const n = this.pack.lookList[e].length;
+      let pick;
+      if (typeof v === "number" && v >= 0) pick = Math.floor(v) % n;
+      else if (e === this.emotion) pick = this.variant < n ? this.variant : 0;
+      else if (n > 1) { pick = rnd(0, n - 1); if (pick >= (this.lastLook[e] || 0)) pick++; }
+      else pick = 0;
+      if (e === this.emotion && pick !== this.variant) this.pop = 0.6;
       if (e !== this.emotion) {
         this.pop = 1; this.since = now; this.tearY = -1; this.nextTear = now + 1500; this.thinkDots = 0;
         for (const h of this.hearts) h.alive = false;
         this.nextHeart = now + 200;
       }
-      this.emotion = e;
-      const look = this.pack.looks[e];
+      this.emotion = e; this.variant = pick; this.lastLook[e] = pick;
+      const look = this.look;
       this.gtx = look.gazeX; this.gty = look.gazeY;
     }
     setAsleep(on, now = performance.now()) {
@@ -1094,9 +1121,9 @@ const FaceKit = (() => {
       } else { this.pop = 1; this.blink = 0; this.setEmotion(this.emotion, now); }
     }
     // Face::setStill: the emotion settled, no blinks, glances or flourishes.
-    setStill(e, now = performance.now()) {
-      this.still = true; this.asleep = false; this.setEmotion(e, now);
-      const look = this.pack.looks[e];
+    setStill(e, now = performance.now(), v = 0) {
+      this.still = true; this.asleep = false; this.setEmotion(e, now, v);
+      const look = this.look;
       this.curL = { ...look.l }; this.curR = { ...look.r }; this.smile = look.smile;
       this.blink = 0; this.blinkClosing = false; this.pop = this.squint = this.twitch = 0;
       this.gazeX = this.gtx; this.gazeY = this.gty; this.mouth = 0; this.talking = false; this.jitter = 0;
@@ -1106,7 +1133,7 @@ const FaceKit = (() => {
     step(now) {
       this.frame++;
       if (this.still) return;
-      const look = this.pack.looks[this.emotion], P = this.pack;
+      const look = this.look, P = this.pack;
       const f = this.asleep ? 0.12 : 0.25;
       morph(this.curL, this.asleep ? P.asleep : look.l, f);
       morph(this.curR, this.asleep ? P.asleep : look.r, f);
@@ -1275,7 +1302,7 @@ const FaceKit = (() => {
       }
     }
     drawFlourishes(leftOuter, rightOuter, eyeTop, eyeBottom, now) {
-      const fx = this.pack.looks[this.emotion].fx, since = now - this.since;
+      const fx = this.look.fx, since = now - this.since;
       const lo = fl(leftOuter), ro = fl(rightOuter);
       if (fx.has("pop") && since < 900) this.glyph(BANG, 116, 4);
       if (fx.has("blush")) for (let i = 0; i < 2; ++i) {
@@ -1316,7 +1343,7 @@ const FaceKit = (() => {
     }
     render(now = performance.now()) {
       this.buf.fill(0);
-      const P = this.pack, look = P.looks[this.emotion], lively = !this.still && !this.asleep;
+      const P = this.pack, look = this.look, lively = !this.still && !this.asleep;
       let bob = this.asleep ? Math.sin(this.breath) * 2 : -this.mouth * 2;
       if (lively && look.fx.has("bounce")) bob -= Math.abs(Math.sin(this.frame * 0.18)) * 3;
       const sway = (lively && look.fx.has("wobble")) ? Math.sin(this.frame * 0.08) * 3 : 0;
@@ -1358,7 +1385,7 @@ const FaceKit = (() => {
     }
     ctx.putImageData(img, 0, 0);
   }
-  function still(pack, emotion) { const s = new Sim(pack, emotion); s.setStill(emotion); return s.render(); }
+  function still(pack, emotion, v = 0) { const s = new Sim(pack, emotion, undefined, v); s.setStill(emotion, undefined, v); return s.render(); }
 
   return { W, H, EYE_KEYS, EYE_DEF, LIMITS, resolve, Sim, paint, still,
            setFallback(p) { fallback = p; } };
@@ -1560,7 +1587,7 @@ const FaceKit = (() => {
   function mirrorFace(s) {
     const sim = live.avatar; if (!sim) return;
     const on = server.running && !!s.robot;
-    if (s.emotion && live.pack?.looks[s.emotion]) { live.emotion = s.emotion; sim.setEmotion(s.emotion); }
+    if (s.emotion && live.pack?.looks[s.emotion]) { live.emotion = s.emotion; sim.setEmotion(s.emotion, undefined, s.variant ?? 0); }
     sim.setAsleep(!on || !s.awake);
     sim.talking = on && !!s.speaking;
   }
@@ -1987,7 +2014,7 @@ const FaceKit = (() => {
   ];
   const FX_LABELS = { blush: "Blush", tear: "Tear", dots: "Thinking dots", pop: "“!”", steam: "Steam", shake: "Shake",
                       hearts: "Hearts", question: "“?”", sparkle: "Sparkles", bounce: "Bounce", wobble: "Sway" };
-  const fstate = { list: [], active: "rocky", emotions: [], fxNames: [], sel: null, emo: "neutral",
+  const fstate = { list: [], active: "rocky", emotions: [], fxNames: [], sel: null, emo: "neutral", look: 0,
                    draft: null, dirty: false, eyeMode: "both", previewed: false, loaded: false };
   const sims = [];   // [{canvas, sim}] drawn while the Faces tab shows
   const facesTab = () => !$("p-faces").hidden;
@@ -1997,8 +2024,8 @@ const FaceKit = (() => {
   const current = () => fstate.draft || packOf(fstate.sel)?.pack;
   const label = e => e === "asleep" ? "Asleep" : e === "talking" ? "Talking" : e[0].toUpperCase() + e.slice(1);
 
-  function makeSim(resolved, emo, talking) {
-    const s = new FaceKit.Sim(resolved, emo === "asleep" || emo === "talking" ? "neutral" : emo);
+  function makeSim(resolved, emo, talking, look = 0) {
+    const s = new FaceKit.Sim(resolved, emo === "asleep" || emo === "talking" ? "neutral" : emo, undefined, look);
     if (emo === "asleep") s.setAsleep(true);
     if (talking || emo === "talking") s.talkDemo = true;
     return s;
@@ -2082,7 +2109,8 @@ const FaceKit = (() => {
       const b = document.createElement("button"); b.type = "button"; b.className = "facecard"; b.dataset.emo = e;
       b.setAttribute("aria-pressed", e === fstate.emo);
       const c = oled("", label(e));
-      const t = document.createElement("span"); t.textContent = label(e);
+      const t = document.createElement("span"), n = res.lookList[e]?.length || 1;
+      t.textContent = label(e) + (n > 1 ? ` · ${n} looks` : "");
       b.append(c, t); b.onclick = () => selectEmotion(e);
       box.appendChild(b);
       addSim(c, makeSim(res, e), "gallery");
@@ -2095,19 +2123,57 @@ const FaceKit = (() => {
     const ps = sims.find(s => s.group === "packs" && s.canvas.parentElement === card);
     if (ps) ps.sim.setPack(res);
   }
-  function selectEmotion(e) {
-    fstate.emo = e;
+  function selectEmotion(e, look = 0) {
+    if (e !== fstate.emo) look = 0;
+    fstate.emo = e; fstate.look = look;
     for (const b of $("gallery").children) b.setAttribute("aria-pressed", b.dataset.emo === e);
-    $("seltitle").textContent = label(e);
+    $("seltitle").textContent = label(e) + (look ? ` · look ${look + 1}` : "");
     dropSims("big");
-    addSim($("bigface"), makeSim(resolvedNow(), e), "big");
-    $("bigface").setAttribute("aria-label", `${packOf(fstate.sel)?.pack.name} pack, ${label(e)}`);
+    addSim($("bigface"), makeSim(resolvedNow(), e, false, look), "big");
+    $("bigface").setAttribute("aria-label", `${packOf(fstate.sel)?.pack.name} pack, ${label(e)}, look ${look + 1}`);
+    renderLooks();
     renderEditor();
     if ($("livemirror").checked) mirrorSoon();
   }
+  // An emotion's looks: its main one and its variants. He picks one each time he shows the emotion.
+  function lookCount() { return resolvedNow().lookList[fstate.emo]?.length || 1; }
+  function renderLooks() {
+    const row = $("lookrow"), emo = fstate.emo;
+    row.hidden = emo === "asleep" || emo === "talking";
+    if (row.hidden) return;
+    const n = lookCount(), box = $("lookbtns"); box.innerHTML = "";
+    for (let i = 0; i < n; i++) {
+      const b = document.createElement("button"); b.type = "button"; b.className = "lookbtn";
+      b.textContent = i ? `Look ${i + 1}` : "Main"; b.setAttribute("aria-pressed", i === fstate.look);
+      b.onclick = () => selectEmotion(emo, i);
+      box.appendChild(b);
+    }
+    $("lookadd").hidden = $("lookdel").hidden = !editable();
+    $("lookadd").disabled = n >= 4;
+    $("lookdel").disabled = fstate.look === 0;
+  }
+  $("lookadd").onclick = () => {
+    const e = mainEntry(true);
+    e.variants = e.variants || [];
+    if (e.variants.length >= 3) return;
+    e.variants.push({});   // starts as the main look: change it below
+    faceEdited(); renderGallery(); selectEmotion(fstate.emo, e.variants.length);
+  };
+  $("lookdel").onclick = () => {
+    const e = mainEntry(false);
+    if (!fstate.look || !e.variants) return;
+    e.variants.splice(fstate.look - 1, 1);
+    if (!e.variants.length) delete e.variants;
+    faceEdited(); renderGallery(); selectEmotion(fstate.emo, fstate.look - 1);
+  };
 
   // ── the editor (your own packs) ──
-  function entry(make) {   // the selected emotion's entry in the draft (filled in from what it shows, if missing)
+  // What the editor changes: the selected look's entry in the draft (a variant lists only what differs).
+  function entry(make) {
+    if (fstate.emo === "asleep" || !fstate.look) return mainEntry(make);
+    return (mainEntry(make).variants || [])[fstate.look - 1] || {};
+  }
+  function mainEntry(make) {   // the selected emotion's entry in the draft (filled in from what it shows, if missing)
     const d = fstate.draft;
     if (fstate.emo === "asleep") { if (make) d.asleep = d.asleep || {}; return d.asleep || {}; }
     d.emotions = d.emotions || {};
@@ -2128,20 +2194,24 @@ const FaceKit = (() => {
   function eyeValue(k) {
     const look = resolvedNow(), sel = fstate.emo;
     if (sel === "asleep") return look.asleep[k];
-    const L = look.looks[sel];
+    const L = look.lookList[sel][fstate.look] || look.looks[sel];
     return fstate.eyeMode === "right" ? L.r[k] : L.l[k];
   }
   function setEye(k, v) {
-    const e = entry(true);
+    const e = entry(true), variant = fstate.emo !== "asleep" && fstate.look > 0;
+    // A variant without its own "right" uses the main look's: take a copy before changing it.
+    const own = () => { if (variant && !e.right && mainEntry(false).right) e.right = { ...mainEntry(false).right }; };
     if (fstate.emo === "asleep" || fstate.eyeMode === "both") {
       e[k] = v;
-      if (e.right) { delete e.right[k]; if (!Object.keys(e.right).length) delete e.right; }
+      own();
+      if (e.right) { delete e.right[k]; if (!Object.keys(e.right).length) { if (variant && mainEntry(false).right) e.right = {}; else delete e.right; } }
     } else if (fstate.eyeMode === "left") {
-      const look = resolvedNow().looks[fstate.emo];
+      const look = resolvedNow().lookList[fstate.emo][fstate.look];
+      own();
       e.right = e.right || {};
       if (!(k in e.right)) e.right[k] = look.r[k];   // keep the right eye as it is
       e[k] = v;
-    } else { e.right = e.right || {}; e.right[k] = v; }
+    } else { own(); e.right = e.right || {}; e.right[k] = v; }
     faceEdited();
   }
   function sliderRowEl(id, name, min, max, step, value, hint, onInput) {
@@ -2168,7 +2238,7 @@ const FaceKit = (() => {
       sl.appendChild(sliderRowEl("fe-" + k, name, min, max, step, eyeValue(k), hint, v => setEye(k, v)));
     }
     if (sel === "asleep") return;
-    const look = resolvedNow().looks[sel];
+    const look = resolvedNow().lookList[sel][fstate.look] || resolvedNow().looks[sel];
     const fxb = $("fxboxes"); fxb.innerHTML = "";
     for (const f of fstate.fxNames) {
       const l = document.createElement("label"); const c = document.createElement("input");
@@ -2176,7 +2246,7 @@ const FaceKit = (() => {
       c.onchange = () => {
         const e = entry(true), set = new Set(e.fx || []);
         c.checked ? set.add(f) : set.delete(f);
-        if (set.size) e.fx = fstate.fxNames.filter(n => set.has(n)); else delete e.fx;
+        if (set.size || fstate.look) e.fx = fstate.fxNames.filter(n => set.has(n)); else delete e.fx;   // a variant's [] = none
         faceEdited();
       };
       l.append(c, " " + (FX_LABELS[f] || f)); fxb.appendChild(l);
@@ -2225,7 +2295,7 @@ const FaceKit = (() => {
   function mirrorSoon() { clearTimeout(mirrorTimer); mirrorTimer = setTimeout(() => tryOn(true), 250); }
   async function tryOn(quiet) {
     const emo = fstate.emotions.includes(fstate.emo) ? fstate.emo : "neutral";
-    try { await post("/api/face_preview", { pack: current(), emotion: emo }); fstate.previewed = true; if (!quiet) toast(`Showing ${label(emo)} on ${NAME}`); }
+    try { await post("/api/face_preview", { pack: current(), emotion: emo, variant: emo === fstate.emo ? fstate.look : 0 }); fstate.previewed = true; if (!quiet) toast(`Showing ${label(emo)} on ${NAME}`); }
     catch (e) { if (!quiet || !/stopped|connected/.test(e.message)) toast(e.message, true); }
   }
   function restoreRobotFace() { if (fstate.previewed) { fstate.previewed = false; post("/api/face_restore").catch(() => {}); } }

@@ -45,45 +45,50 @@ void morph(EyeShape& c, const EyeShape& t, float f) {
   c.dy = approach(c.dy, t.dy, f);
 }
 
-EyeShape eye(float w, float h, float rt, float rb, float st = 0, float sb = 0, float lid = 0, float cheek = 0,
-             float dx = 0, float dy = 0) {
-  EyeShape e;
-  e.w = w; e.h = h; e.rt = rt; e.rb = rb; e.st = st; e.sb = sb; e.lid = lid; e.cheek = cheek; e.dx = dx; e.dy = dy;
-  return e;
+// Rocky's own face, the pack the robot has before the brain sends one: a copy of server/faces/rocky.json (minus its
+// author and description). server/tests/test_faces.py checks they match.
+const char kRockyPack[] = R"json({"name":"Default","gap":16,"y":0,"cyclops":false,"outline":false,"glint":true,"mouth":"never","asleep":{"w":30,"h":3,"rt":1,"rb":1},"emotions":{
+"neutral":{"w":34,"h":34,"rt":12,"rb":12,"variants":[{"w":32,"h":32,"rt":16,"rb":16},{"w":36,"h":30,"rt":11,"rb":11,"lid":3}]},
+"happy":{"w":36,"h":36,"rt":12,"rb":12,"cheek":16,"fx":["blush"],"variants":[{"w":38,"h":34,"rt":16,"rb":12,"cheek":24},{"w":36,"h":38,"rt":15,"rb":15,"cheek":8,"gaze":[0,-2]}]},
+"sad":{"w":32,"h":26,"rt":10,"rb":10,"st":-9,"lid":4,"fx":["tear"],"variants":[{"w":30,"h":22,"rt":9,"rb":9,"st":-12,"lid":6,"dy":3,"gaze":[0,4]},{"w":36,"h":36,"rt":14,"rb":16,"st":-12,"lid":2,"gaze":[0,3]}]},
+"angry":{"w":34,"h":24,"rt":8,"rb":8,"st":10,"fx":["steam","shake"],"variants":[{"w":36,"h":18,"rt":6,"rb":6,"st":12,"fx":["steam"]},{"w":32,"h":26,"rt":8,"rb":10,"st":14,"cheek":6,"fx":["shake"]}]},
+"surprised":{"w":38,"h":44,"rt":19,"rb":19,"fx":["pop"],"pop":0.3,"variants":[{"w":30,"h":48,"rt":15,"rb":15},{"w":34,"h":40,"rt":17,"rb":17,"right":{"w":40,"h":48,"rt":20,"rb":20,"dy":-2}}]},
+"sleepy":{"w":34,"h":26,"rt":10,"rb":10,"lid":14,"variants":[{"w":34,"h":24,"rt":10,"rb":10,"lid":16,"dy":3,"gaze":[0,3]},{"w":34,"h":26,"rt":10,"rb":10,"lid":11,"right":{"lid":18}}]},
+"thinking":{"w":30,"h":30,"rt":11,"rb":11,"lid":5,"fx":["dots"],"gaze":[7,-5],"variants":[{"right":{"lid":9},"gaze":[-7,-5]},{"w":34,"h":20,"rt":8,"rb":8,"st":4,"lid":0,"gaze":[0,-2]}]},
+"curious":{"w":30,"h":30,"rt":11,"rb":11,"right":{"w":38,"h":40,"rt":15,"rb":15,"dy":-2},"gaze":[-5,-3],"pop":0.15,"variants":[{"w":38,"h":40,"rt":15,"rb":15,"dy":-2,"right":{"w":30,"h":30,"rt":11,"rb":11,"dy":0},"gaze":[5,-3]},{"w":36,"h":40,"rt":16,"rb":16,"right":{},"gaze":[0,-4],"pop":0.2}]},
+"skeptical":{"w":34,"h":38,"rt":13,"rb":12,"st":-3,"right":{"w":34,"h":34,"rt":12,"rb":12,"lid":17},"gaze":[4,0],"variants":[{"w":34,"h":34,"rt":12,"rb":12,"st":0,"lid":17,"right":{"w":34,"h":38,"rt":13,"rb":12,"st":-3,"lid":0},"gaze":[-4,0]},{"w":36,"h":20,"rt":7,"rb":7,"st":0,"right":{},"gaze":[6,0]}]},
+"excited":{"w":38,"h":40,"rt":16,"rb":16,"cheek":10,"fx":["sparkle","bounce"],"pop":0.25,"variants":[{"w":40,"h":44,"rt":20,"rb":20,"cheek":0},{"w":38,"h":36,"rt":16,"rb":12,"cheek":20}]},
+"love":{"w":36,"h":34,"rt":14,"rb":14,"cheek":12,"fx":["hearts","blush"],"pop":0.2,"variants":[{"w":36,"h":30,"rt":13,"rb":13,"lid":8,"cheek":8,"gaze":[0,-3]},{"w":40,"h":36,"rt":18,"rb":12,"cheek":20,"fx":["hearts"],"gaze":[0,-3]}]},
+"confused":{"w":32,"h":36,"rt":13,"rb":12,"st":-5,"right":{"w":28,"h":24,"rt":10,"rb":10,"st":4,"dy":4},"fx":["question","wobble"],"variants":[{"w":28,"h":24,"rt":10,"rb":10,"st":4,"dy":4,"right":{"w":32,"h":36,"rt":13,"rb":12,"st":-5,"dy":0}},{"w":32,"h":30,"rt":12,"rb":12,"st":6,"dy":-2,"right":{"h":26,"st":-6,"dy":3},"fx":["question"]}]}
+}})json";
+
+// A JSON value from a variant if it lists it, else from the emotion's main look.
+JsonVariantConst pick(JsonObjectConst e, JsonObjectConst v, const char* key) {
+  return (!v.isNull() && !v[key].isNull()) ? v[key] : e[key];
 }
 
-EmotionLook both(const EyeShape& e, uint16_t fx = 0, float pop = 0.12f, float gx = 0, float gy = 0) {
-  EmotionLook l;
-  l.l = l.r = e;
-  l.fx = fx;
-  l.pop = pop;
-  l.gazeX = gx;
-  l.gazeY = gy;
-  return l;
-}
+void readEye(JsonObjectConst o, EyeShape& e);
 
-// Rocky's own face: the pack the robot has before the brain sends one. Keep in step with server/faces/rocky.json.
-void rockyPack(FacePack& p) {
-  p = FacePack();
-  using E = Emotion;
-  auto& L = p.looks;
-  L[(int)E::Neutral] = both(eye(34, 34, 12, 12));
-  L[(int)E::Happy] = both(eye(36, 36, 12, 12, 0, 0, 0, 16), FX_BLUSH);
-  L[(int)E::Sad] = both(eye(32, 26, 10, 10, -9, 0, 4), FX_TEAR);
-  L[(int)E::Angry] = both(eye(34, 24, 8, 8, 10), FX_STEAM | FX_SHAKE);
-  L[(int)E::Surprised] = both(eye(38, 44, 19, 19), FX_POP, 0.3f);
-  L[(int)E::Sleepy] = both(eye(34, 26, 10, 10, 0, 0, 14));
-  L[(int)E::Thinking] = both(eye(30, 30, 11, 11, 0, 0, 5), FX_DOTS, 0.12f, 7, -5);
-  L[(int)E::Curious] = both(eye(30, 30, 11, 11), 0, 0.15f, -5, -3);
-  L[(int)E::Curious].r = eye(38, 40, 15, 15, 0, 0, 0, 0, 0, -2);
-  L[(int)E::Skeptical] = both(eye(34, 38, 13, 12, -3), 0, 0.12f, 4, 0);
-  L[(int)E::Skeptical].r = eye(34, 34, 12, 12, 0, 0, 17);
-  L[(int)E::Excited] = both(eye(38, 40, 16, 16, 0, 0, 0, 10), FX_SPARKLE | FX_BOUNCE, 0.25f);
-  L[(int)E::Love] = both(eye(36, 34, 14, 14, 0, 0, 0, 12), FX_HEARTS | FX_BLUSH, 0.2f);
-  L[(int)E::Confused] = both(eye(32, 36, 13, 12, -5), FX_QUESTION | FX_WOBBLE);
-  L[(int)E::Confused].r = eye(28, 24, 10, 10, 4, 0, 0, 0, 0, 4);
-  p.asleep = eye(30, 3, 1, 1);
-  p.mouth = 2;   // eyes only: they swell with his voice instead
+// One of an emotion's looks: its main one (v null) or a variant, which lists only what it changes (faces.py).
+void readLook(JsonObjectConst e, JsonObjectConst v, EmotionLook& look) {
+  EyeShape base;  // a listed emotion starts from the plain eye, not from Rocky's version of it
+  readEye(e, base);
+  if (!v.isNull()) readEye(v, base);
+  look.l = base;
+  look.r = base;
+  readEye(pick(e, v, "right").as<JsonObjectConst>(), look.r);
+  look.pop = constrain(pick(e, v, "pop") | 0.12f, 0.0f, 0.6f);
+  look.smile = constrain(pick(e, v, "smile") | 0.0f, -6.0f, 6.0f);
+  JsonVariantConst gaze = pick(e, v, "gaze");
+  look.gazeX = constrain(gaze[0] | 0.0f, -20.0f, 20.0f);
+  look.gazeY = constrain(gaze[1] | 0.0f, -20.0f, 20.0f);
+  look.fx = 0;
+  for (JsonVariantConst f : pick(e, v, "fx").as<JsonArrayConst>()) {
+    const char* name = f | "";
+    for (const FxName& fx : kFx) {
+      if (!strcmp(name, fx.name)) look.fx |= fx.bit;
+    }
+  }
 }
 
 void readEye(JsonObjectConst o, EyeShape& e) {
@@ -116,13 +121,11 @@ bool emotionFromName(const char* name, Emotion& out) {
 
 // ── packs ───────────────────────────────────────────────────────────────────
 
-bool Face::applyPackJson(const char* json, bool save) {
-  JsonDocument doc;
-  if (deserializeJson(doc, json)) return false;
-  JsonObjectConst p = doc.as<JsonObjectConst>();
-  if (p.isNull()) return false;
-  FacePack n;
-  rockyPack(n);  // anything a pack leaves out stays as Rocky's
+namespace {
+
+// A pack (JSON) on top of `base`: anything it leaves out stays as base has it.
+void readPack(JsonObjectConst p, FacePack& n, const FacePack& base) {
+  n = base;
   strlcpy(n.name, p["name"] | "unnamed", sizeof(n.name));
   n.gap = constrain(p["gap"] | n.gap, 0.0f, 60.0f);
   n.y = constrain(p["y"] | n.y, -20.0f, 20.0f);
@@ -136,29 +139,45 @@ bool Face::applyPackJson(const char* json, bool save) {
   for (int i = 0; i < static_cast<int>(Emotion::COUNT); ++i) {
     JsonObjectConst e = emos[kEmotionNames[i]];
     if (e.isNull()) continue;
-    EmotionLook& look = n.looks[i];
-    EyeShape base;  // a listed emotion starts from the plain eye, not from Rocky's version of it
-    readEye(e, base);
-    look.l = base;
-    look.r = base;
-    readEye(e["right"], look.r);
-    look.pop = constrain(e["pop"] | 0.12f, 0.0f, 0.6f);
-    look.smile = constrain(e["smile"] | 0.0f, -6.0f, 6.0f);
-    look.gazeX = constrain(e["gaze"][0] | 0.0f, -20.0f, 20.0f);
-    look.gazeY = constrain(e["gaze"][1] | 0.0f, -20.0f, 20.0f);
-    look.fx = 0;
-    for (JsonVariantConst f : e["fx"].as<JsonArrayConst>()) {
-      const char* name = f | "";
-      for (const FxName& fx : kFx) {
-        if (!strcmp(name, fx.name)) look.fx |= fx.bit;
-      }
+    readLook(e, JsonObjectConst(), n.looks[i]);
+    n.variantCount[i] = 0;
+    for (JsonObjectConst v : e["variants"].as<JsonArrayConst>()) {
+      if (n.variantCount[i] >= kMaxLooks - 1) break;
+      readLook(e, v, n.variants[i][n.variantCount[i]++]);
     }
   }
+}
+
+// Rocky's own pack (kRockyPack), read once.
+const FacePack& rockyBuiltIn() {
+  static FacePack rocky;   // a FacePack is ~5 KB: none of them on the stack
+  static bool made = false;
+  if (!made) {
+    made = true;
+    JsonDocument doc;
+    deserializeJson(doc, kRockyPack);
+    readPack(doc.as<JsonObjectConst>(), rocky, rocky);   // on top of a blank pack (rocky starts as one)
+  }
+  return rocky;
+}
+
+void rockyPack(FacePack& p) { p = rockyBuiltIn(); }
+
+}  // namespace
+
+bool Face::applyPackJson(const char* json, bool save) {
+  JsonDocument doc;
+  if (deserializeJson(doc, json)) return false;
+  JsonObjectConst p = doc.as<JsonObjectConst>();
+  if (p.isNull()) return false;
+  static FacePack n;
+  readPack(p, n, rockyBuiltIn());  // anything a pack leaves out stays as Rocky's
   pack_ = n;
   Emotion e = emotion_;
+  int v = variant_;
   emotion_ = Emotion::COUNT;  // force setEmotion to pick up the new look
-  setEmotion(e);
-  if (still_) setStill(true, e);
+  setEmotion(e, v);
+  if (still_) setStill(true, e, variant_);
   if (save) {
     Preferences prefs;
     prefs.begin("face", false);
@@ -175,13 +194,13 @@ bool Face::applyPackJson(const char* json, bool save) {
   return true;
 }
 
-void Face::setStill(bool on, Emotion e) {
+void Face::setStill(bool on, Emotion e, int variant) {
   still_ = on;
   if (!on) return;
   tricks_.stop(millis(), true);
   asleep_ = false;
-  setEmotion(e);
-  const EmotionLook& look = pack_.looks[static_cast<int>(e)];
+  setEmotion(e, variant < 0 ? 0 : variant);
+  const EmotionLook& look = lookNow();
   curL_ = look.l;
   curR_ = look.r;
   smile_ = look.smile;
@@ -231,8 +250,22 @@ void Face::begin() {
   nextIdleTrickMs_ = millis() + random(20000, 40000);
 }
 
-void Face::setEmotion(Emotion e) {
+void Face::setEmotion(Emotion e, int variant) {
   if (e >= Emotion::COUNT) return;
+  const int i = static_cast<int>(e);
+  const int n = pack_.lookCount(i);
+  int v;
+  if (variant >= 0) {
+    v = variant % n;
+  } else if (e == emotion_) {
+    v = variant_ < n ? variant_ : 0;   // the same emotion again: keep its look
+  } else if (n > 1) {
+    v = random(n - 1);                  // any look but the one it had last time
+    if (v >= lastLook_[i]) v++;
+  } else {
+    v = 0;
+  }
+  if (e == emotion_ && v != variant_) pop_ = 0.6f;   // a new look for the same emotion: a smaller spring
   if (e != emotion_) {
     pop_ = 1.0f;  // a little overshoot sells the change
     emotionSinceMs_ = millis();
@@ -243,8 +276,10 @@ void Face::setEmotion(Emotion e) {
     nextHeartMs_ = millis() + 200;
   }
   emotion_ = e;
+  variant_ = v;
+  lastLook_[i] = v;
   // Some emotions look somewhere (thinking: up and to the side); the rest release the gaze.
-  const EmotionLook& look = pack_.looks[static_cast<int>(e)];
+  const EmotionLook& look = pack_.look(i, v);
   gazeTargetX_ = look.gazeX;
   gazeTargetY_ = look.gazeY;
 }
@@ -293,7 +328,7 @@ void Face::setTalking(bool on, float level) {
 void Face::stepAnimation(uint32_t nowMs) {
   frame_++;
   if (still_) return;
-  const EmotionLook& look = pack_.looks[static_cast<int>(shown())];
+  const EmotionLook& look = lookNow();
 
   // Morph the eye shapes toward the current emotion (or shut, if asleep).
   float f = sleepLook() ? 0.12f : 0.25f;  // eyes close slowly, change fast
@@ -637,7 +672,7 @@ void Face::drawMouth(int cx, int cy, int eyeBottom) {
 }
 
 void Face::drawFlourishes(float leftOuter, float rightOuter, int eyeTop, int eyeBottom) {
-  const EmotionLook& look = pack_.looks[static_cast<int>(shown())];
+  const EmotionLook& look = lookNow();
   uint16_t fx = look.fx;
   uint32_t since = millis() - emotionSinceMs_;
   int lo = static_cast<int>(floorf(leftOuter)), ro = static_cast<int>(floorf(rightOuter));
@@ -697,7 +732,7 @@ void Face::drawZeds() {
 
 void Face::render() {
   u8g2_.clearBuffer();
-  const EmotionLook& look = pack_.looks[static_cast<int>(shown())];
+  const EmotionLook& look = lookNow();
   bool lively = !still_ && !sleepLook();
 
   // Vertical bob: breathing while asleep, a bounce with the mouth while talking.
@@ -761,7 +796,7 @@ const char* Face::trickPlaying() { return tricks_.active(millis()) ? tricks_.pla
 
 // Where render() would put the eyes this frame (no bounce or sway: a trick moves them itself).
 void Face::trickHome(tricks::Home& home) {
-  const EmotionLook& look = pack_.looks[static_cast<int>(shown())];
+  const EmotionLook& look = lookNow();
   float bob = -mouth_ * 2.0f;
   float cy = SCREEN_H / 2 + pack_.y + gazeY_ + bob;
   if (talking_ && pack_.mouth != 2) cy -= 2;

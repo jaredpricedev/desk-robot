@@ -30,8 +30,9 @@ All Phase 1 messages use the JSON envelope:
 ```json
 {"type": "wake_grant", "room_id": "office", "ts": 1700000000.0, "payload": {"client_id": "...", "active_room": "office", "rms": 0.42, "snr": 12.5}}
 {"type": "wake_cancel", "room_id": "kitchen", "ts": 1700000000.0, "payload": {"client_id": "...", "winner_room": "office", "reason": "arbitration_lost"}}
-{"type": "reflex", "room_id": "office", "ts": 1700000000.0, "payload": {"emo": "thinking", "tilt": 10, "sfx": "chirp_01"}}
+{"type": "reflex", "room_id": "office", "ts": 1700000000.0, "payload": {"emo": "thinking", "v": 0, "tilt": 10, "sfx": "chirp_01"}}
 {"type": "choreography", "room_id": "office", "ts": 1700000000.0, "payload": {"emo": "skeptical", "pan": -15, "tilt": 5, "duration_ms": 400}}
+{"type": "choreography", "room_id": "office", "ts": 1700000000.0, "payload": {"emo": "happy", "v": 2}}   // v: which look (see emotion)
 {"type": "choreography", "room_id": "office", "ts": 1700000000.0, "payload": {"trick": "icon", "arg": "bulb", "duration_ms": 300}}
 {"type": "abort_audio", "room_id": "office", "ts": 1700000000.0, "payload": {"reason": "barge_in"}}
 {"type": "state_sync", "room_id": "office", "ts": 1700000000.0, "payload": {"active_room": "office", "previous_room": null, "rooms": ["office"], "timers": [], "tasks": []}}
@@ -74,7 +75,10 @@ Binary `0x03` frames: one sharp still (JPEG), the answer to a `snapshot` request
 ## Server → robot
 
 ```json
-{"type": "emotion", "name": "happy"}   // neutral happy sad angry surprised sleepy thinking curious skeptical excited love confused
+{"type": "emotion", "name": "happy", "v": 1}   // neutral happy sad angry surprised sleepy thinking curious skeptical excited love confused
+                                  // v (0.5.0+): which of the emotion's looks (0 = its main one; a pack's "variants");
+                                  // the brain picks it so the robot and the web faces match. Without v the robot picks
+                                  // one itself. Older firmware ignores it.
 {"type": "pan", "deg": -20}
 {"type": "tilt", "deg": 15}
 {"type": "speak_begin", "bytes": 0}      // binary TTS audio frames follow; bytes = total if known, 0 = streaming (robot starts after 200 ms of audio)
