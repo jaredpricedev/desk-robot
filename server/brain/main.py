@@ -1850,7 +1850,8 @@ async def _sound_request(cmd: dict, room_id: str) -> dict:
     if action == "volume":
         if jukebox.now is None:
             return {"ok": False}
-        return {"ok": True, "volume": await jukebox.set_volume(jukebox.volume + float(cmd.get("delta", 0)))}
+        level = float(cmd["level"]) if cmd.get("level") is not None else jukebox.volume + float(cmd.get("delta", 0))
+        return {"ok": True, "volume": await jukebox.set_volume(level)}
     status = jukebox.status()
     return {"ok": status is not None, **(status or {})}
 

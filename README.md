@@ -363,7 +363,14 @@ away from the computer.
 | "Rocky, let's play Pictionary" | He draws something secret (picked at random from about 150 easy things) and you say what you think it is. One guess per drawing: he tells you right or wrong (and what it was), then draws the next. You can ask for a hint or say "I give up". "I don't want to play anymore" ends it with your score. The drawing stays up to 60 seconds while you guess, and he answers guesses without his name. He doesn't know what he drew until you guess or give up (the game checks your guess), so chatting mid-game can't give it away. Needs firmware 0.4.4. |
 | "what do you see?" | He describes the current camera frame, and only what is actually in it. |
 | "track me" / "stop tracking" | His head follows your face, or stops. |
-| "Rocky, sleep" / "goodnight" | He says goodnight and stops listening until you say his name. His screen shows the sleep face for a few seconds, then the clock. |
+| "Rocky, sleep" | He says goodnight and stops listening until you say his name. His screen shows the sleep face for a few seconds, then the clock. |
+| "good night" / "good morning" / "I'm leaving" / "I'm home" | A [routine](#routines): lights, locks and the day ahead in one go. After "good night" he goes to sleep. |
+| "play some jazz" / "play rain sounds for an hour" | [Internet radio or a sleep sound](#music-and-sleep-sounds), on the mirror's speaker or his. "Stop", "resume", "turn it down". |
+| "wake me up every weekday at 7" | An [alarm](#alarms) that rings until you say "I'm up" or "snooze". |
+| "what's the weather this weekend?" / "what's the news?" | The [forecast](#weather-news-and-your-calendar) for any day this week, or NPR's headlines. "Play the news" plays NPR's five-minute bulletin. |
+| "put lunch with Sam on my calendar tomorrow at noon" | [Added to your calendar](#weather-news-and-your-calendar). "What's on my calendar Friday?" |
+| "lock the front door" / "lock up" | [Locks](#locks) through Home Assistant. Unlocking by voice is off unless you turn it on. |
+| "Rocky, my name is Sam" | He [learns Sam's voice](#whos-talking), and from then on knows who's talking. |
 | "Rocky, help me focus for 25 minutes" | A [focus session](#focus-mode): he answers nothing until it ends, and only speaks up when you pick up your phone. "Hey Rocky, stop focus" ends it early. |
 | "Rocky, tell me when the cat comes back" | He [watches](#tell-me-when) where his head points and tells you when it happens, reminding you if you don't answer. "Rocky, stop watching" stops it. Needs the OpenAI key. |
 
@@ -693,6 +700,103 @@ unless you set `DEFAULT_ROOM_ID` in `server/.env`. Add `&mic=0` for a mirror tha
 talks. A dashboard (`/dashboard?room=kitchen`) can talk with `&speaker=1` and
 hear with `&mic=1`.
 
+### Music and sleep sounds
+
+"Rocky, play some jazz" plays an internet radio station from
+[SomaFM](https://somafm.com) (listener-supported, no ads, no account). He
+knows nine: Groove Salad (chill, lo-fi, "some music"), Sonic Universe (jazz),
+Drone Zone (ambient, focus, study), Deep Space One, Indie Pop Rocks, Folk
+Forward, Secret Agent (lounge), Underground 80s and Metal Detector. Ask for a
+station by name or by any of those words. He can't play a particular song
+or artist (with a Spotify key and [computer control](#let-him-use-your-computer)
+he can on your computer). Add your own stations in `RADIO_STATIONS` in
+`server/brain/config.py`.
+
+"Play rain sounds" plays a sleep sound: rain, thunderstorm, ocean, fan,
+white, pink or brown noise. They're made on the brain, loop without a seam,
+play an hour (`SLEEP_SOUNDS_MINUTES`) unless you say how long ("for 20
+minutes"), and fade out over the last 15 seconds.
+
+It plays on the mirror's speaker when you ask at a mirror that has one, else
+on the robot. "Stop", "pause the music", "resume", "turn it up", "volume 30
+percent" and "what's playing?" all work. When he talks, the music on a mirror
+gets quieter under his voice; on the robot it pauses and picks up again
+after. The robot plays radio through the brain, which needs
+[ffmpeg](https://ffmpeg.org) (`brew install ffmpeg`); sleep sounds and the
+mirror don't. Music on the robot needs firmware 0.5.0, which keeps the
+robot listening while music plays, so "Rocky, stop" works.
+
+### Alarms
+
+"Wake me up at 7", "set an alarm for Saturday at 9am", "wake me up every
+weekday at 7", "every Monday and Thursday at 6". Reminders repeat the same
+way: "remind me to take out the trash every Tuesday at 7pm". An alarm rings
+where you last talked to him (the robot, or a mirror with a speaker when the
+robot isn't in that room), with a chime and a line from him, for up to 10 minutes (`ALARM_RING_MINUTES`). "Snooze" (or "ten
+more minutes") brings it back in 9; "I'm up", "stop" or "alarm off" ends it
+and tells you when the next one is. The screens list them with their days.
+
+### Weather, news and your calendar
+
+He knows the forecast for the next week: "will it rain tomorrow?", "what's
+the weather Friday?", "this weekend?", "this week?". The mirror shows the
+next four days.
+
+"What's the news?" reads the top headlines from NPR, and "tech news",
+"science news", "world", "business", "health" and "sports" read those. "Play
+the news" plays NPR News Now, their five-minute bulletin, updated every hour.
+Other feeds go in `NEWS_FEEDS` in `server/brain/config.py`.
+
+"Add dentist to my calendar on Tuesday at 3", "put lunch with Sam on my
+calendar tomorrow at noon", "add pay rent to my calendar on the 1st" (no time:
+all day). Events go into the brain's own calendar, which he reads together
+with your ICS calendars. To put them in a Home Assistant calendar instead,
+set `HA_CALENDAR=calendar.family` in `server/.env`. "What's on my calendar
+tomorrow?" works for any day this week.
+
+### Locks
+
+With Home Assistant, "lock the front door", "lock the back door" and "lock
+up" (every lock) work, and the good night and leaving routines lock up.
+Unlocking is different: anyone within earshot, or a voice through a window
+or a speaker, can talk to him. So `UNLOCK_BY_VOICE` in `server/.env` is
+`never` unless you change it:
+
+- `never`: he locks, never unlocks.
+- `pin`: say the code from `LOCK_PIN` with it: "unlock the front door, 4 3
+  2 1". Anyone who hears you say it knows it.
+- `household`: only for a voice he [knows](#whos-talking) as one of the
+  household. A voice print is not a password: a recording of you could pass.
+
+### Routines
+
+One phrase, several things:
+
+| Say | He does |
+| --- | --- |
+| "good morning" | lights on; today's weather, calendar and reminders |
+| "good night" | all lights off, locks up, tells you what's first tomorrow, goes to sleep |
+| "I'm leaving" | all lights off, locks up, the weather |
+| "I'm home" | lights on, reminders due |
+
+He tells you how it went in his own words (one model call; set
+`ROUTINES_IN_HIS_WORDS = False` for a plain line). Change them, turn one off
+or add your own in `server/routines.json`:
+
+```json
+{
+  "good morning": {"steps": ["turn on the kitchen lights", "play some jazz"], "news": true},
+  "movie night": {"say": ["movie night", "movie time"], "steps": ["dim the living room lights to 20%"]},
+  "leaving": {"off": true}
+}
+```
+
+`steps` are anything you could say to him yourself; `say` is what starts it
+(so does "run the movie night routine"); `brief` picks what he tells you
+(`weather`, `calendar`, `reminders`, `tomorrow`); `"news": true` adds the
+headlines and `"sleep": true` sends him to sleep after. The file is read each
+time, so edits apply at once.
+
 ### What he remembers
 
 When a conversation winds down, he writes it up in his journal: one short
@@ -711,6 +815,32 @@ the first time you talk each day, notices when it's been a few days, marks
 milestones (a week of talking, a year since you met), and has his own
 goodnights. It's all in `server/data/companion.db`; `JOURNAL = False` in
 `server/brain/config.py` turns the journal off.
+
+### Who's talking
+
+Say "Rocky, my name is Sam" (or "I'm Sam", "call me Sam"). He greets Sam and
+learns their voice from the next few things they say to him. After that he
+knows who's talking, and keeps his memories per person: what he knows about
+Sam, how long they've known each other, and things to ask Sam about later.
+The house's human (`HUMAN_NAME`) should introduce themselves first: the first
+person to do it is household, and so is anyone named in `HOUSEHOLD` in
+`server/.env` (`HOUSEHOLD=Jordan,Riley`). Everyone else is a guest. A voice
+he doesn't know is "a guest" until they introduce themselves.
+
+He learns faces too: when someone he knows by voice talks to the robot with
+only their face in view, he keeps a look at it. Then he knows who walked in
+and says hello by name, and a short "yes" with your face in front of him is
+still you. "Who am I?", "learn my voice" and "forget my voice" (which forgets
+the face too) work.
+
+He needs a sentence of a second or more to tell a voice; a short "yes" is
+taken to be whoever he was just talking to. Saying a name that already has a
+voice doesn't fool him: "You don't sound like Sam." The models are
+[WeSpeaker](https://github.com/wenet-e2e/wespeaker)'s ResNet34 for voices and
+OpenCV's SFace for faces, about 30 MB, downloaded the first time from Hugging
+Face and GitHub. Everything runs on your computer, and the prints are kept
+in `server/data/companion.db`. Turn either off with `VOICE_ID` or `FACE_ID` in
+`server/brain/config.py`.
 
 ### When he speaks up
 
@@ -1006,12 +1136,16 @@ cd server && python -m unittest tests/test_*.py
   computer only. Other user accounts on this computer can open it too.
 - **Voice is unauthenticated by design.** Anyone in earshot can say "hey
   Rocky". All he can do is move his head and spend a fraction of a cent,
-  plus, if you switch on computer control, open the sites, apps, music and
+  run your lights, lock your doors, add to your lists and calendar, and play
+  sound, plus, if you switch on computer control, open the sites, apps, music and
   Shortcuts on your lists (no typing, clicking or buying). A Shortcut only
   runs after he asks and the next thing said to him starts with a yes. With
   an OpenAI key, anyone can also start a focus session or a "tell me when"
   watch, which sends camera pictures to OpenAI until it ends (at most 3
-  hours, about 25 cents) or someone stops it.
+  hours, about 25 cents) or someone stops it. Unlocking doors by voice is
+  off unless you set `UNLOCK_BY_VOICE` ([Locks](#locks)). Knowing who's
+  talking is for his memory, not security: a voice print can be fooled by
+  a recording.
 - **What leaves your computer:** each question sends the transcript, the recent
   conversation, your name from `HUMAN_NAME`, a camera picture and the
   face note (while he's awake; turn "A picture with every question"
@@ -1024,6 +1158,10 @@ cd server && python -m unittest tests/test_*.py
   Open-Meteo for the weather at the location you set (rounded to about
   1 km); the dashboard's town search sends what you type to Open-Meteo.
   With a Spotify key, "play ..." sends the search words to Spotify.
+  Radio streams come from SomaFM and the news from NPR, only when you ask.
+  The voice and face models come from Hugging Face and GitHub the first
+  time; unlike the others they are not pinned to a checksum here, so the
+  brain trusts the first download and refuses a different file later.
   **During a focus session or a "tell me when" watch**, a camera picture
   goes to OpenAI every 3 seconds, and only then. It is the same picture you see on the Live tab,
   with you in it. OpenAI's API data policy covers what it keeps and for how
@@ -1032,7 +1170,10 @@ cd server && python -m unittest tests/test_*.py
   both to it, also while he sleeps on the clock (the camera at 5 frames a
   second, so a wave can wake him; the mic, so his name can). They stop when
   the brain disconnects. There is no light that shows it.
-- **What is stored:** the in-memory conversation and your dashboard
+- **What is stored:** his memories, journal, reminders, calendar events
+  and the voice and face prints of people who introduced themselves
+  (`server/data/companion.db`; "forget my voice" removes a person's prints),
+  the in-memory conversation and your dashboard
   settings (`server/settings.json`, and the clock part in the robot's
   flash). The dashboard's log lives in memory and is gone when the launcher
   stops. Nothing else is kept unless

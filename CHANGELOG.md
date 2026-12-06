@@ -51,6 +51,32 @@ Software and firmware 0.5.0:
   answers from its own speaker. Timers set there ring there, and he speaks
   up wherever you last talked to him. A question both the robot and the
   mirror heard is answered once.
+- He knows who's talking. "Rocky, my name is Sam": he learns Sam's voice
+  from the next few things they say, and their face from the robot's camera.
+  His memories, the days you've talked and the things to ask about later are
+  kept per person, a voice he doesn't know is a guest, and he says hello by
+  name to whoever walks in. "Who am I?", "learn my voice", "forget my voice".
+  Runs on your computer; the models (about 30 MB) download the first time.
+- Music and sleep sounds: "play some jazz" plays one of nine SomaFM radio
+  stations, "play rain sounds for an hour" one of seven sleep sounds made on
+  the brain. On the mirror you asked at, or the robot (radio there needs
+  ffmpeg on the brain). Stop, pause, resume, louder, quieter, what's playing.
+- Alarms that repeat ("every weekday at 7", "Mondays and Thursdays"), on a
+  named day ("Saturday at 9am"), and ring until you say "I'm up" or
+  "snooze". Reminders repeat too.
+- The forecast for any day this week ("will it rain tomorrow?", "this
+  weekend?"), and four days of it on the mirror.
+- The news: NPR's headlines read out, by topic, or their five-minute
+  bulletin played.
+- "Put lunch with Sam on my calendar tomorrow at noon": into the brain's own
+  calendar, or a Home Assistant one (`HA_CALENDAR`).
+- Locks through Home Assistant: "lock the front door", "lock up". Unlocking
+  by voice is off unless you set `UNLOCK_BY_VOICE` to `pin` or `household`.
+- Routines: "good morning", "good night", "I'm leaving", "I'm home", and
+  your own in `server/routines.json`.
+- Firmware: the robot keeps listening while it plays music.
+- Fixed: "start DJ mode" was sent to Home Assistant.
+- Fixed: a slow Home Assistant held up everything else for seconds.
 - Fixed: after a question at the mirror or dashboard, the robot stopped
   hearing you until it reconnected.
 - Fixed: lists on the screens emptied each time a device connected.

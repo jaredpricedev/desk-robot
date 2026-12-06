@@ -165,6 +165,10 @@ class CommandTests(unittest.TestCase):
         r = self.say("turn it down")
         self.assertEqual(self.calls[-1], {"action": "volume", "delta": -0.15})
         self.assertIn("75 percent", r.reply)
+        self.say("volume 30 percent")
+        self.assertEqual(self.calls[-1], {"action": "volume", "level": 0.3})
+        self.say("set the music to half")
+        self.assertEqual(self.calls[-1], {"action": "volume", "level": 0.5})
 
     def test_the_fan_is_still_the_fan(self):
         self.assertNotEqual(getattr(self.say("turn on the fan"), "intent", ""), "sound_play")

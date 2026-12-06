@@ -233,7 +233,9 @@ _SOUND_RESUME_RE = re.compile(r"^(?:please\s+)?(?:resume|unpause|continue|keep\s
 _SOUND_VOLUME_RE = re.compile(
     r"^(?:please\s+)?(?:(?:turn|crank)\s+(?:it|this|that|the\s+(?:music|radio|sound|volume))\s+(?P<dir>up|down)|"
     r"(?:make\s+(?:it|the\s+music)|music)\s+(?P<dir2>louder|quieter|softer)|(?:volume|music)\s+(?P<dir3>up|down)|"
-    r"(?P<dir4>louder|quieter|softer))(?:\s+please)?[.!?]*$",
+    r"(?P<dir4>louder|quieter|softer)|"
+    r"(?:(?:set|turn)\s+(?:the\s+)?(?:music|radio|volume|it)\s+(?:volume\s+)?(?:to|at)|(?:music\s+)?volume(?:\s+to|\s+at)?)\s+"
+    r"(?P<level>\d{1,3}|half)(?:\s*(?:%|percent))?)(?:\s+please)?[.!?]*$",
     re.IGNORECASE,
 )
 _SNOOZE_RE = re.compile(
@@ -502,6 +504,12 @@ class FastPathRouter:
         if m_vol:
             if not playing.get("ok"):
                 return None
+            level = m_vol.group("level")
+            if level:
+                to = 0.5 if level.lower() == "half" else min(100, int(level)) / 100
+                res = self.sound({"action": "volume", "level": to}, room_id)
+                pct = round(res.get("volume", 0) * 100)
+                return FastPathResult(True, "sound_volume", f"Music at {pct} percent.", "neutral", res)
             way = next(g for g in (m_vol.group("dir"), m_vol.group("dir2"), m_vol.group("dir3"), m_vol.group("dir4")) if g)
             up = way.lower() in ("up", "louder")
             res = self.sound({"action": "volume", "delta": 0.15 if up else -0.15}, room_id)
