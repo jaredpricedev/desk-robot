@@ -639,6 +639,19 @@
     document.getElementById("mirror-wx-meta").textContent = cond;
     const rain = typeof w.precip_pct === "number" && w.precip_pct >= 20 ? ` · ${w.precip_pct}% rain` : "";
     document.getElementById("mirror-wx-range").textContent = `H ${w.high}° · L ${w.low}°${rain}`;
+    const days = document.getElementById("mirror-wx-days");
+    if (days) {
+      days.innerHTML = "";
+      (w.days || []).forEach((d) => {
+        const li = document.createElement("li");
+        const name = document.createElement("span");
+        name.textContent = (d.weekday || "").slice(0, 3);
+        const temps = document.createElement("span");
+        temps.textContent = `${d.high}° / ${d.low}°` + (d.precip_pct >= 40 ? ` · ${d.precip_pct}%` : "");
+        li.append(name, temps);
+        days.appendChild(li);
+      });
+    }
   }
 
   function renderTimers() {

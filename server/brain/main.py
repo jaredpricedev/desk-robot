@@ -54,6 +54,8 @@ import websockets
 from hub import HubRegistry, PresenceManager, WakeArbitrator, extract_token, make_envelope, parse_message
 from memory import MemoryStore, Mood, events_in_words
 from memory.journal import Journal
+from tools.calendar_ics import LocalEvents
+from tools.news import NewsClient
 from tools import (
     CalendarClient,
     HomeAssistantClient,
@@ -98,7 +100,7 @@ ha_client = HomeAssistantClient(url=config.HA_URL, token=config.HA_TOKEN)
 task_tracker = TaskTracker(config.COMPANION_DB_PATH)
 timer_manager = TimerManager(active_room_provider=lambda: hub_registry.active_room)
 reminder_manager = ReminderManager(config.COMPANION_DB_PATH, active_room_provider=lambda: hub_registry.active_room)
-calendar_client = CalendarClient()
+calendar_client = CalendarClient(local=LocalEvents(config.COMPANION_DB_PATH))
 web_lookup_client = WebLookupClient()
 weather_client = WeatherClient()
 presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
@@ -114,6 +116,7 @@ proactive_engine = ProactiveTriggerEngine()
 guest_modes = GuestModeManager()
 show_and_tell: ShowAndTellPipeline | None = None
 active_user_name: str = config.HUMAN_NAME
+speaker_role: str = "unknown"   # who's talking, as far as he can tell: "household", "guest" or "unknown"
 voice_backend: VoiceBackend | None = None
 
 
@@ -134,6 +137,11 @@ fast_path_router = FastPathRouter(
     calendar=calendar_client,
     memory=memory_store,
     announce_fn=_announce_room_sync,
+    news=NewsClient(config.NEWS_FEEDS),
+    speaker_role=lambda: speaker_role,
+    unlock_by_voice=config.UNLOCK_BY_VOICE,
+    lock_pin=os.environ.get("LOCK_PIN", ""),
+    ha_calendar=config.HA_CALENDAR,
 )
 fast_path_router.sound = lambda cmd, room: _sound_request_sync(cmd, room)   # (defined further down)
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
@@ -1207,6 +1215,7 @@ def _fetch_screen_info() -> dict:
         if w.get("ok"):
             info["weather"] = {k: w.get(k) for k in ("temp", "unit", "condition", "high", "low", "precip_pct",
                                                       "icon", "location")}
+            info["weather"]["days"] = (w.get("days") or [])[1:5]   # the next four, for the mirror
     except Exception as e:
         print(f"  (weather for the screens failed: {e})")
     try:
@@ -1664,11 +1673,12 @@ async def _sound_request(cmd: dict, room_id: str) -> dict:
         if sink is None:
             return {"ok": False, "error": "no_speaker"}
         kind, name = cmd["kind"], cmd["name"]
-        url = sound.STATIONS[name]["url"] if kind == "radio" else ""
+        url = (cmd.get("url") or sound.STATIONS[name]["url"]) if kind == "radio" else ""
         if kind == "radio" and not sink.plays_urls and not sound.have_ffmpeg():
             return {"ok": False, "error": "no_ffmpeg"}
         seconds = cmd.get("seconds") or (config.SLEEP_SOUNDS_MINUTES * 60 if kind == "sleep" else 0)
-        await jukebox.play(sound.Playing(kind, name, url, time.time() + seconds if seconds else 0.0), sink)
+        await jukebox.play(sound.Playing(kind, name, url, time.time() + seconds if seconds else 0.0,
+                                         label=str(cmd.get("label") or "")), sink)
         return {"ok": True, **(jukebox.status() or {}), "seconds": seconds}
     if action == "snooze":
         item, _ringing = _ringing, None

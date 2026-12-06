@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import ssl
@@ -140,6 +141,54 @@ class WeatherClient:
             return (self.lat, self.lon, self.location_name)
         return None
 
+    def forecast(self, when: str, city: str = "") -> dict[str, Any]:
+        """The forecast for "tomorrow", a weekday ("friday"), "weekend" or "week", from get_weather's seven days."""
+        res = self.get_weather(city)
+        if not res.get("ok"):
+            return res
+        days = res.get("days") or []
+        today = datetime.date.today()
+        when = (when or "").lower().strip()
+        unit = res["unit"]
+
+        def by_date(d: datetime.date) -> dict | None:
+            return next((x for x in days if x["date"] == d.isoformat()), None)
+
+        def one(d: dict, name: str) -> str:
+            rain = f", {d['precip_pct']} percent chance of rain" if d["precip_pct"] >= 25 else ""
+            return f"{name}: {d['condition']}, a high of {d['high']} and a low of {d['low']}{rain}"
+
+        if when in ("week", "this week", "the week"):
+            picked = [(x, x["weekday"]) for x in days[1:6]]
+        elif when in ("weekend", "this weekend", "the weekend"):
+            if today.weekday() >= 5:   # it's the weekend now: what's left of it
+                wanted = [(today, "Today")] + ([(today + datetime.timedelta(days=1), "Tomorrow")] if today.weekday() == 5 else [])
+            else:
+                sat = today + datetime.timedelta(days=5 - today.weekday())
+                wanted = [(sat, "Saturday"), (sat + datetime.timedelta(days=1), "Sunday")]
+            picked = [(x, n) for x, n in ((by_date(d), n) for d, n in wanted) if x]
+        else:
+            if when == "tomorrow":
+                target, name = today + datetime.timedelta(days=1), "Tomorrow"
+            elif when in ("today", "tonight"):
+                target, name = today, "Today"
+            else:
+                names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+                if when not in names:
+                    return {"ok": False, "error": "I can only see the next seven days."}
+                ahead = (names.index(when) - today.weekday()) % 7
+                target, name = today + datetime.timedelta(days=ahead), when.capitalize()
+            d = by_date(target)
+            picked = [(d, name)] if d else []
+        if not picked:
+            return {"ok": False, "error": "The forecast doesn't reach that far."}
+        parts = [one(d, n) for d, n in picked]
+        summary = (f"In {res['location']}, " if city else "") + "; ".join(parts) + "."
+        if city:
+            summary = summary[0].upper() + summary[1:]
+        return {"ok": True, "summary": summary, "days": [d for d, _ in picked], "icon": picked[0][0]["icon"],
+                "location": res["location"], "unit": unit, "when": when}
+
     def get_weather(self, city: str = "") -> dict[str, Any]:
         """Return current weather & today's high/low for `city` (or local area)."""
         loc = self._geocode(city) if city.strip() else self._auto_location()
@@ -158,11 +207,11 @@ class WeatherClient:
             "latitude": f"{lat:.4f}",
             "longitude": f"{lon:.4f}",
             "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
-            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
             "temperature_unit": temp_unit,
             "wind_speed_unit": "mph",
             "timezone": "auto",
-            "forecast_days": 1,
+            "forecast_days": 7,
         })
         status, data = self._http(f"https://api.open-meteo.com/v1/forecast?{q}", self.timeout)
         if status != 200 or not isinstance(data, dict) or "current" not in data:
@@ -180,8 +229,23 @@ class WeatherClient:
 
         rain_note = f" {precip} percent chance of rain." if precip >= 25 else ""
         summary = f"In {label}, it's {temp} degrees {unit_sym} and {condition}, with a high of {hi} and a low of {lo}.{rain_note}"
+        days = []
+        for i, date in enumerate(daily.get("time") or []):
+            def col(name, default=None, i=i):
+                vals = daily.get(name) or []
+                return vals[i] if i < len(vals) and vals[i] is not None else default
+            d_cond, d_icon = WMO_CODES.get(int(col("weather_code", code)), (condition, icon))
+            try:
+                when = datetime.date.fromisoformat(str(date))
+            except ValueError:
+                continue
+            days.append({"date": when.isoformat(), "weekday": when.strftime("%A"),
+                         "high": round(float(col("temperature_2m_max", hi))), "low": round(float(col("temperature_2m_min", lo))),
+                         "precip_pct": int(round(float(col("precipitation_probability_max", 0) or 0))),
+                         "condition": d_cond, "icon": d_icon})
         result = {
             "ok": True,
+            "days": days,
             "location": label,
             "temp": temp,
             "unit": unit_sym,

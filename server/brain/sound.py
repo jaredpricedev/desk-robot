@@ -245,10 +245,13 @@ class Playing:
     name: str                 # "sonic universe", "rain"
     url: str = ""
     until: float = 0.0        # time.time() it stops (fading out first); 0: until stopped
+    label: str = ""           # how to say it, when the name won't do ("NPR News Now")
     started: float = field(default_factory=time.time)
 
     @property
     def title(self) -> str:
+        if self.label:
+            return self.label
         return self.name.title() if self.kind == "radio" else self.name.capitalize()
 
     def to_dict(self) -> dict:
@@ -326,7 +329,7 @@ class Jukebox:
         playing = self.paused_at
         if playing.until and playing.until <= time.time():
             return False
-        await self.play(Playing(playing.kind, playing.name, playing.url, playing.until), self._paused_sink)
+        await self.play(Playing(playing.kind, playing.name, playing.url, playing.until, playing.label), self._paused_sink)
         return True
 
     async def set_volume(self, level: float) -> float:

@@ -91,11 +91,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_weather",
-            "description": "Get live current weather, temperature, high/low, and rain chance for your local area or any named city.",
+            "description": "Get live current weather, temperature, high/low, and rain chance for your local area or any "
+                           "named city, or the forecast for up to seven days ahead.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "city": {"type": "string", "description": "Optional city name (omit for local area)."},
+                    "day": {"type": "string", "description": "Omit for now. Else 'tomorrow', a weekday like 'friday', "
+                                                              "'weekend' or 'week'."},
                 },
             },
         },
@@ -306,7 +309,8 @@ def build_tool_actions(
         if weather is None:
             return ("Weather tool is not configured.", None)
         city = str(args.get("city") or "").strip()
-        res = weather.get_weather(city)
+        day = str(args.get("day") or "").strip().lower()
+        res = weather.forecast(day, city) if day and day not in ("today", "now") else weather.get_weather(city)
         if res.get("ok"):
             return (res["summary"], None)
         return (str(res.get("error") or "Could not fetch weather."), None)

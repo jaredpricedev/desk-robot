@@ -15,9 +15,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from tools.calendar_ics import CalendarClient
+from tools.calendar_ics import CalendarClient, describe_when, parse_event_when
 from tools.conversions import try_convert_or_math
 from tools.home_assistant import HomeAssistantClient
+from tools.news import NewsClient
+from tools.news import spoken as news_spoken
 from tools.reminders import REPEAT_WORDS_RE, ReminderManager, parse_repeat, parse_when
 from tools.tasks import TaskTracker
 from tools.timers import TimerManager, format_duration
@@ -122,6 +124,17 @@ _WEATHER_RE = re.compile(
     r"(?:\s+(?:today|right\s+now|outside))?[?!.]*$",
     re.IGNORECASE,
 )
+_FORECAST_RE = re.compile(
+    r"^(?:what(?:'s|\s+is|\s+will)\s+(?:the\s+)?(?:weather|forecast)(?:\s+be)?(?:\s+like)?|"
+    r"how(?:'s|\s+is|\s+will)\s+(?:the\s+)?weather(?:\s+be)?(?:\s+looking)?|"
+    r"(?:is\s+it|will\s+it|is\s+it\s+going\s+to)\s+(?:rain|snow|be\s+(?:cold|hot|warm|nice|sunny))|"
+    r"do\s+i\s+need\s+an?\s+(?:umbrella|jacket|coat))"
+    r"\s+(?:for\s+|on\s+)?(?P<when>tomorrow|this\s+weekend|the\s+weekend|this\s+week|"
+    r"(?:this\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))"
+    r"(?:\s+in\s+(?P<city>[a-zA-Z .,'-]{2,40}?))?[?!.]*$"
+    r"|^what(?:'s|\s+is)\s+the\s+(?P<when2>weekend|week|tomorrow's)\s+forecast[?!.]*$",
+    re.IGNORECASE,
+)
 _TIME_RE = re.compile(
     r"^(?:what(?:'s| is)\s+(?:the\s+)?(?:current\s+)?time|what\s+time\s+is\s+it|"
     r"tell\s+me\s+the\s+time)[?!.]*$",
@@ -152,6 +165,35 @@ _CALENDAR_TODAY_RE = re.compile(
 )
 _CALENDAR_NEXT_RE = re.compile(
     r"^(?:when(?:'s| is)\s+my\s+next\s+(?:meeting|event|appointment)|what(?:'s| is)\s+next\s+on\s+my\s+calendar)[?!.]*$",
+    re.IGNORECASE,
+)
+_CALENDAR_DAY_RE = re.compile(
+    r"^(?:what(?:'s|\s+is)\s+(?:on\s+)?my\s+(?:calendar|schedule|agenda)|what\s+do\s+i\s+have(?:\s+going\s+on)?|"
+    r"what(?:'s|\s+is)\s+happening|am\s+i\s+(?:free|busy))\s+(?:for\s+|on\s+)?"
+    r"(?P<day>tomorrow|(?:this\s+|next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))[?!.]*$",
+    re.IGNORECASE,
+)
+_CALENDAR_ADD_RE = re.compile(
+    r"^(?:please\s+)?(?:add|put|schedule|create|make|book)\s+(?:an?\s+)?(?:(?:event|appointment|meeting)\s+)?"
+    r"(?:(?:called|for)\s+)?(?P<body>.+?)\s+(?:to|on|in|into)\s+(?:my\s+|the\s+|our\s+)?(?:calendar|schedule)"
+    r"(?P<rest>(?:\s+.+?)?)[.!?]*$"
+    r"|^(?:please\s+)?schedule\s+(?:an?\s+)?(?P<body2>.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+_NEWS_RE = re.compile(
+    r"^(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:latest\s+)?(?:(?P<topic>[a-z]+)\s+)?(?:news|headlines)(?:\s+today)?|"
+    r"(?:give|tell|read)\s+me\s+(?:the\s+)?(?:latest\s+)?(?:(?P<topic2>[a-z]+)\s+)?(?:news|headlines)|"
+    r"what(?:'s|\s+is)\s+(?:happening|going\s+on)\s+in\s+the\s+world|(?:the\s+)?(?:news|headlines))[?!.]*$",
+    re.IGNORECASE,
+)
+_NEWS_PLAY_RE = re.compile(
+    r"^(?:please\s+)?(?:play|put\s+on|start)\s+(?:the\s+)?(?:news|news\s+bulletin|npr|npr\s+news|"
+    r"(?:my\s+|the\s+)?(?:flash|news)\s+briefing)(?:\s+please)?[.!?]*$|^(?:my\s+|the\s+)?(?:flash|news)\s+briefing[.!?]*$",
+    re.IGNORECASE,
+)
+_LOCK_RE = re.compile(
+    r"^(?:please\s+)?(?:(?P<act>lock|unlock)\s+(?P<target>.+?)|(?P<up>lock\s+up|lock\s+everything))"
+    r"(?:[,\s]+(?:(?:the\s+)?(?:code|pin|passcode)(?:\s+is)?\s*)?(?P<pin>(?:\d[\s-]*){3,8}))?(?:\s+please)?[.!?]*$",
     re.IGNORECASE,
 )
 _REMEMBER_RE = re.compile(
@@ -249,6 +291,11 @@ class FastPathRouter:
         memory: Any | None = None,
         announce_fn: Callable[[str, str], str] | None = None,
         sound: Callable[[dict, str], dict] | None = None,
+        news: NewsClient | None = None,
+        speaker_role: Callable[[], str] | None = None,
+        unlock_by_voice: str = "never",
+        lock_pin: str = "",
+        ha_calendar: str = "",
     ) -> None:
         self.ha = ha
         self.timers = timers
@@ -259,6 +306,11 @@ class FastPathRouter:
         self.memory = memory
         self.announce_fn = announce_fn
         self.sound = sound   # sound(command, room_id) -> result: plays music and sleep sounds (main.py)
+        self.news = news
+        self.speaker_role = speaker_role or (lambda: "unknown")   # "household", "guest" or "unknown": who's talking
+        self.unlock_by_voice = unlock_by_voice                     # "never", "pin" or "household"
+        self.lock_pin = "".join(ch for ch in str(lock_pin or "") if ch.isdigit())
+        self.ha_calendar = ha_calendar                             # a Home Assistant calendar to add events to
 
     def try_handle(self, utterance: str, *, room_id: str = "default") -> FastPathResult | None:
         """Attempt deterministic handling. Returns FastPathResult or None for LLM fallback."""
@@ -274,7 +326,9 @@ class FastPathRouter:
             or self._try_reminder(text, room_id)
             or self._try_sound(text, room_id)
             or self._try_weather_or_time(text)
-            or self._try_calendar(text)
+            or self._try_calendar(text, room_id)
+            or self._try_news(text, room_id)
+            or self._try_lock(text)
             or self._try_convert(text)
             or self._try_light(text, room_id)
             or self._try_ha_extras(text, room_id)
@@ -453,9 +507,40 @@ class FastPathRouter:
 
     # ── Calendar ──────────────────────────────────────────────────────────────
 
-    def _try_calendar(self, text: str) -> FastPathResult | None:
+    def _try_calendar(self, text: str, room_id: str = "default") -> FastPathResult | None:
         if self.calendar is None:
             return None
+        m_day = _CALENDAR_DAY_RE.match(text)
+        if m_day:
+            said = m_day.group("day").lower()
+            when = parse_event_when(said)
+            if when is None:
+                return None
+            label = "tomorrow" if said == "tomorrow" else "on " + when[0].strftime("%A")
+            return FastPathResult(True, "calendar", self.calendar.day_summary(when[0].date(), label), "neutral", {})
+        m_add = _CALENDAR_ADD_RE.match(text)
+        if m_add:
+            body = " ".join(x for x in (m_add.group("body"), m_add.group("rest"), m_add.group("body2")) if x)
+            when = parse_event_when(body)
+            if when is None:
+                if m_add.group("body2"):
+                    return None   # "schedule a call" with no day or time: let the model ask
+                return FastPathResult(True, "calendar_add", "When is it? Say the day, and the time if it has one.",
+                                      "curious", {})
+            start, all_day, title = when
+            title = re.sub(r"^(?:(?:an?|the|my|for|called)\s+)+|\s+(?:on|at|for|from)$", "", title.strip(), flags=re.I)
+            title = title.strip(" ,.") or "Event"
+            if self.ha_calendar and self.ha.configured:
+                end = start + (datetime.timedelta(days=1) if all_day else datetime.timedelta(hours=1))
+                res = self.ha.create_calendar_event(self.ha_calendar, title, start, end, all_day)
+                if not res.get("ok"):
+                    return FastPathResult(True, "calendar_add", "Home Assistant didn't take the event.", "confused", {"ha": res})
+                res = {"ok": True, "summary": title, "when_str": describe_when(start, all_day), "ha": res}
+            else:
+                res = self.calendar.add_event(title, start, all_day=all_day)
+                if not res.get("ok"):
+                    return FastPathResult(True, "calendar_add", res.get("error", "I couldn't add that."), "confused", res)
+            return FastPathResult(True, "calendar_add", f"Added {title} to your calendar, {res['when_str']}.", "happy", res)
         if _CALENDAR_TODAY_RE.match(text):
             return FastPathResult(True, "calendar", self.calendar.format_today(), "neutral", {"events": self.calendar.snapshot()})
         if _CALENDAR_NEXT_RE.match(text):
@@ -467,6 +552,81 @@ class FastPathRouter:
             loc = f" at {ev['location']}" if ev.get("location") else ""
             return FastPathResult(True, "calendar", f"Next up is {ev['summary']} at {ev['time_str']}{loc}.", "neutral", {"next": ev["summary"]})
         return None
+
+    # ── News ─────────────────────────────────────────────────────────────────
+
+    def _try_news(self, text: str, room_id: str) -> FastPathResult | None:
+        if self.news is None:
+            return None
+        if _NEWS_PLAY_RE.match(text):
+            if self.sound is None:
+                return None
+            got = self.news.bulletin()
+            if not got.get("ok"):
+                return FastPathResult(True, "news", got["error"], "confused", got)
+            res = self.sound({"action": "play", "kind": "radio", "name": "npr news now", "url": got["url"],
+                              "label": "NPR News Now"}, room_id)
+            if not res.get("ok"):
+                why = {"no_speaker": "There's no speaker I can play that on right now.",
+                       "no_ffmpeg": "To play the news through the robot I need ffmpeg installed on the computer."}
+                return FastPathResult(True, "news", why.get(res.get("error"), "I couldn't play the news."), "sad", res)
+            return FastPathResult(True, "news_play", "Here's the latest from NPR News.", "neutral", res)
+        m = _NEWS_RE.match(text)
+        if not m:
+            return None
+        said = (m.group("topic") or m.group("topic2") or "").lower()
+        if said in ("the", "latest", "today's", "todays", "your", "my"):
+            said = ""
+        topic = self.news.topic(said)
+        if topic is None:
+            return None   # "what's the Mars news": the model can search for that
+        res = self.news.headlines(topic)
+        if not res.get("ok"):
+            return FastPathResult(True, "news", res["error"], "confused", res)
+        return FastPathResult(True, "news", news_spoken(res), "neutral", res)
+
+    # ── Locks ────────────────────────────────────────────────────────────────
+
+    def _try_lock(self, text: str) -> FastPathResult | None:
+        m = _LOCK_RE.match(text)
+        if not m:
+            return None
+        lock = bool(m.group("up")) or m.group("act").lower() == "lock"
+        target = "all" if m.group("up") else m.group("target").strip()
+        if not lock and not re.search(r"door|lock|gate|garage|all|every", target, re.I):
+            return None   # "unlock my phone", "unlock the achievement": not the house
+        if lock and not m.group("up") and not re.search(r"door|lock|gate|garage|all|every|house|up", target, re.I):
+            return None   # "lock in", "lock the screen"
+        if not lock:
+            allowed, why = self._may_unlock(m.group("pin") or "")
+            if not allowed:
+                return FastPathResult(True, "unlock_refused", why, "neutral", {"target": target})
+        res = self.ha.control_lock(target, lock)
+        name = "all the doors" if res.get("entity_id") == "all" else re.sub(r"^(?:the|my)\s+", "", target, flags=re.I)
+        if res.get("ok"):
+            return FastPathResult(True, "lock" if lock else "unlock", f"{'Locked' if lock else 'Unlocked'} {name}.",
+                                  "happy" if lock else "neutral", {"ha": res, "target": name})
+        if not self.ha.configured:
+            return FastPathResult(True, "lock", "Home Assistant isn't set up, so I can't reach the locks.", "sad", {"ha": res})
+        return FastPathResult(True, "lock", f"Home Assistant didn't answer when I tried {name}.", "confused", {"ha": res})
+
+    def _may_unlock(self, pin: str) -> tuple[bool, str]:
+        """Unlocking by voice opens the house to anyone in earshot: off unless set (config.UNLOCK_BY_VOICE)."""
+        mode = self.unlock_by_voice
+        if mode == "pin":
+            said = "".join(ch for ch in pin if ch.isdigit())
+            if not self.lock_pin:
+                return False, "Unlocking needs a code, and none is set. Set LOCK_PIN in server/.env."
+            if not said:
+                return False, "What's the code? Say unlock, the door, then the code."
+            if said != self.lock_pin:
+                return False, "That's not the code."
+            return True, ""
+        if mode == "household":
+            if self.speaker_role() == "household":
+                return True, ""
+            return False, "I only unlock doors for voices I know. Use your phone for that one."
+        return False, "I don't unlock doors by voice. Anyone could ask. Use your phone for that one."
 
     # ── Quick Memory Capture ──────────────────────────────────────────────────
 
@@ -541,6 +701,16 @@ class FastPathRouter:
             now = datetime.datetime.now()
             pretty = now.strftime("%A, %B %d").replace(" 0", " ")
             return FastPathResult(True, "date_now", f"Today is {pretty}.", "neutral", {"date": pretty})
+
+        m_f = _FORECAST_RE.match(text)
+        if m_f and self.weather is not None:
+            when = (m_f.group("when") or m_f.group("when2") or "").lower().replace("this ", "").replace("the ", "")
+            when = when.replace("tomorrow's", "tomorrow").strip()
+            res = self.weather.forecast(when, (m_f.group("city") or "").strip())
+            if res.get("ok"):
+                rainy = any(d.get("precip_pct", 0) >= 50 for d in res.get("days", []))
+                return FastPathResult(True, "weather", res["summary"], "neutral" if rainy else "happy", res)
+            return FastPathResult(True, "weather", str(res.get("error") or "I couldn't get the forecast."), "confused", res)
 
         m = _WEATHER_RE.match(text)
         if m and self.weather is not None:

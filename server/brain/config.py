@@ -196,6 +196,19 @@ PROACTIVE_MIN_GAP_S = 1200        # at most one unprompted line in this long
 MUSIC_VOLUME = 0.6                 # 0..1, on top of the speaker volume; "turn it up/down" changes it
 SLEEP_SOUNDS_MINUTES = 60          # sleep sounds stop (fading out) after this long unless you say; 0 = never
 ALARM_RING_MINUTES = 10            # an alarm rings this long unless stopped or snoozed
+
+# News: "what's the news", "tech news" (headlines read out) and "play the news" (NPR's hourly bulletin).
+# More topics, or other feeds: {"topic": "https://...rss"}; "top" is the one plain "news" reads.
+NEWS_FEEDS: dict = {}
+
+# Adding events by voice ("add dentist to my calendar Tuesday at 3"): they go to the house's own calendar, shown
+# with your CALENDAR_ICS_URL ones, unless this names a Home Assistant calendar ("calendar.family") to add them to.
+HA_CALENDAR = os.environ.get("HA_CALENDAR", "")
+
+# Unlocking doors by voice. Anyone in earshot, or a speaker by the window, can talk to him, so: "never" (he locks,
+# never unlocks), "pin" (say the code from LOCK_PIN in server/.env with it: "unlock the front door, 4 3 2 1") or
+# "household" (only for a voice he knows as one of the household).
+UNLOCK_BY_VOICE = os.environ.get("UNLOCK_BY_VOICE", "never").strip().lower()
 # More radio stations, besides the SomaFM ones built in: {"name": {"url": "https://...mp3", "words": ["jazz"]}}.
 # "words" are what you might call it ("play some <word>"). The robot needs ffmpeg for radio; screens don't.
 RADIO_STATIONS: dict = {}
