@@ -1,13 +1,13 @@
 {
   "name": "Bean",
   "author": "desk-robot",
-  "description": "Small round eyes set wide, with a little mouth that smiles and frowns.",
+  "description": "Small round eyes set wide.",
   "gap": 36,
   "y": -4,
   "cyclops": false,
   "outline": false,
   "glint": true,
-  "mouth": "always",
+  "mouth": "never",
   "asleep": {
     "w": 18,
     "h": 3,
@@ -20,7 +20,21 @@
       "h": 22,
       "rt": 9,
       "rb": 9,
-      "smile": 2
+      "variants": [
+        {
+          "w": 16,
+          "h": 16,
+          "rt": 8,
+          "rb": 8
+        },
+        {
+          "w": 20,
+          "h": 18,
+          "rt": 7,
+          "rb": 9,
+          "lid": 3
+        }
+      ]
     },
     "happy": {
       "w": 20,
@@ -31,7 +45,26 @@
       "fx": [
         "blush"
       ],
-      "smile": 4
+      "variants": [
+        {
+          "w": 22,
+          "h": 20,
+          "rt": 11,
+          "rb": 8,
+          "cheek": 11
+        },
+        {
+          "w": 20,
+          "h": 24,
+          "rt": 10,
+          "rb": 10,
+          "cheek": 4,
+          "gaze": [
+            0,
+            -2
+          ]
+        }
+      ]
     },
     "sad": {
       "w": 18,
@@ -42,7 +75,32 @@
       "fx": [
         "tear"
       ],
-      "smile": -3
+      "variants": [
+        {
+          "w": 16,
+          "h": 14,
+          "rt": 7,
+          "rb": 7,
+          "st": -7,
+          "lid": 3,
+          "dy": 3,
+          "gaze": [
+            0,
+            4
+          ]
+        },
+        {
+          "w": 22,
+          "h": 24,
+          "rt": 11,
+          "rb": 11,
+          "st": -7,
+          "gaze": [
+            0,
+            3
+          ]
+        }
+      ]
     },
     "angry": {
       "w": 18,
@@ -53,7 +111,26 @@
       "fx": [
         "steam"
       ],
-      "smile": -2
+      "variants": [
+        {
+          "w": 20,
+          "h": 12,
+          "rt": 4,
+          "rb": 5,
+          "st": 8
+        },
+        {
+          "w": 16,
+          "h": 16,
+          "rt": 6,
+          "rb": 8,
+          "st": 9,
+          "cheek": 4,
+          "fx": [
+            "shake"
+          ]
+        }
+      ]
     },
     "surprised": {
       "w": 22,
@@ -63,7 +140,28 @@
       "fx": [
         "pop"
       ],
-      "pop": 0.35
+      "pop": 0.35,
+      "variants": [
+        {
+          "w": 18,
+          "h": 28,
+          "rt": 9,
+          "rb": 9
+        },
+        {
+          "w": 20,
+          "h": 24,
+          "rt": 10,
+          "rb": 10,
+          "right": {
+            "w": 24,
+            "h": 30,
+            "rt": 12,
+            "rb": 12,
+            "dy": -2
+          }
+        }
+      ]
     },
     "sleepy": {
       "w": 18,
@@ -71,7 +169,27 @@
       "rt": 9,
       "rb": 9,
       "lid": 12,
-      "smile": 1
+      "variants": [
+        {
+          "w": 20,
+          "h": 20,
+          "rt": 9,
+          "rb": 10,
+          "lid": 9,
+          "st": -3,
+          "dy": 2,
+          "gaze": [
+            0,
+            3
+          ]
+        },
+        {
+          "lid": 9,
+          "right": {
+            "lid": 15
+          }
+        }
+      ]
     },
     "thinking": {
       "w": 16,
@@ -85,6 +203,29 @@
       "gaze": [
         6,
         -4
+      ],
+      "variants": [
+        {
+          "gaze": [
+            -6,
+            -4
+          ],
+          "right": {
+            "lid": 7
+          }
+        },
+        {
+          "w": 20,
+          "h": 12,
+          "rt": 6,
+          "rb": 6,
+          "lid": 0,
+          "st": 3,
+          "gaze": [
+            0,
+            -2
+          ]
+        }
       ]
     },
     "curious": {
@@ -103,7 +244,37 @@
         -5,
         -3
       ],
-      "smile": 1
+      "variants": [
+        {
+          "w": 22,
+          "h": 26,
+          "rt": 11,
+          "rb": 11,
+          "dy": -2,
+          "right": {
+            "w": 16,
+            "h": 20,
+            "rt": 8,
+            "rb": 8,
+            "dy": 0
+          },
+          "gaze": [
+            5,
+            -3
+          ]
+        },
+        {
+          "w": 20,
+          "h": 26,
+          "rt": 10,
+          "rb": 10,
+          "right": {},
+          "gaze": [
+            0,
+            -4
+          ]
+        }
+      ]
     },
     "skeptical": {
       "w": 18,
@@ -122,7 +293,40 @@
         4,
         0
       ],
-      "smile": -1
+      "variants": [
+        {
+          "w": 18,
+          "h": 22,
+          "rt": 9,
+          "rb": 9,
+          "st": 0,
+          "lid": 11,
+          "right": {
+            "w": 18,
+            "h": 24,
+            "rt": 9,
+            "rb": 9,
+            "st": -3,
+            "lid": 0
+          },
+          "gaze": [
+            -4,
+            0
+          ]
+        },
+        {
+          "w": 20,
+          "h": 12,
+          "rt": 5,
+          "rb": 5,
+          "st": 0,
+          "right": {},
+          "gaze": [
+            6,
+            0
+          ]
+        }
+      ]
     },
     "excited": {
       "w": 22,
@@ -134,8 +338,23 @@
         "sparkle",
         "bounce"
       ],
-      "smile": 5,
-      "pop": 0.25
+      "pop": 0.25,
+      "variants": [
+        {
+          "w": 24,
+          "h": 28,
+          "rt": 12,
+          "rb": 12,
+          "cheek": 0
+        },
+        {
+          "w": 22,
+          "h": 22,
+          "rt": 11,
+          "rb": 8,
+          "cheek": 11
+        }
+      ]
     },
     "love": {
       "w": 20,
@@ -147,8 +366,35 @@
         "hearts",
         "blush"
       ],
-      "smile": 4,
-      "pop": 0.2
+      "pop": 0.2,
+      "variants": [
+        {
+          "w": 20,
+          "h": 18,
+          "rt": 9,
+          "rb": 9,
+          "lid": 5,
+          "cheek": 5,
+          "gaze": [
+            0,
+            -3
+          ]
+        },
+        {
+          "w": 24,
+          "h": 22,
+          "rt": 12,
+          "rb": 8,
+          "cheek": 12,
+          "gaze": [
+            0,
+            -2
+          ],
+          "fx": [
+            "hearts"
+          ]
+        }
+      ]
     },
     "confused": {
       "w": 18,
@@ -167,7 +413,37 @@
         "question",
         "wobble"
       ],
-      "smile": -2
+      "variants": [
+        {
+          "w": 16,
+          "h": 16,
+          "rt": 8,
+          "rb": 8,
+          "st": 0,
+          "dy": 4,
+          "right": {
+            "w": 18,
+            "h": 24,
+            "rt": 9,
+            "rb": 9,
+            "st": -4,
+            "dy": 0
+          }
+        },
+        {
+          "h": 20,
+          "st": 5,
+          "dy": -2,
+          "right": {
+            "h": 16,
+            "st": -5,
+            "dy": 3
+          },
+          "fx": [
+            "question"
+          ]
+        }
+      ]
     }
   }
 }

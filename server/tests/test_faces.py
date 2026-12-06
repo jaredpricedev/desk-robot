@@ -79,12 +79,14 @@ class VariantTests(unittest.TestCase):
         self.assertEqual((two["h"], two["right"], two["fx"]), (30, {}, []))   # both eyes match, no flourishes
         self.assertNotIn("variants", two)
 
-    def test_rocky_has_three_looks_for_every_emotion(self):
-        rocky = faces.load("rocky")
-        for e in faces.EMOTIONS:
-            self.assertEqual(faces.look_count(rocky, e), 3, e)
-            looks = [faces.variant_look(rocky, e, v) for v in range(3)]
-            self.assertEqual(len({repr(sorted(lk.items())) for lk in looks}), 3, e)   # all different
+    def test_built_in_packs_have_three_looks_for_every_emotion_and_no_mouth(self):
+        for name in ("rocky", "bean", "blocky", "visor"):
+            pack = faces.load(name)
+            self.assertEqual(pack["mouth"], "never", name)
+            for e in faces.EMOTIONS:
+                self.assertEqual(faces.look_count(pack, e), 3, (name, e))
+                looks = [faces.variant_look(pack, e, v) for v in range(3)]
+                self.assertEqual(len({repr(sorted(lk.items())) for lk in looks}), 3, (name, e))   # all different
 
     def test_the_robot_and_web_faces_carry_rockys_pack(self):
         """face.cpp (kRockyPack) and web/face.js (ROCKY_PACK) have Rocky's pack built in, for before the brain

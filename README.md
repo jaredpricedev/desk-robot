@@ -782,8 +782,8 @@ apply immediately and are saved in `server/settings.json`, which overrides
 ### Change the face
 
 Pick a face pack in the dashboard's Faces tab. Four come built in: Default
-(soft rounded eyes), Blocky (big square eyes), Bean (small eyes and a mouth
-that smiles), and Visor (one wide bar). To make your own, duplicate one and change it
+(soft rounded eyes), Blocky (big square eyes), Bean (small round eyes set
+wide), and Visor (one wide bar). To make your own, duplicate one and change it
 there; it is saved in `server/faces/custom/` (git-ignored). **Export** gives
 you the file to share and **Import** takes someone else's.
 
@@ -798,8 +798,8 @@ everyone, put it in `server/faces/` and open a pull request.
 An emotion can have up to four looks: its main one and up to three
 **variants**, so happy isn't the same happy every time. Each time he shows
 an emotion he picks one of its looks, never the one it had last time, and
-the robot and the web faces show the same one. Rocky's own pack has three
-looks for every emotion. For happy, that's a crescent "^ ^" smile, a bright
+the robot and the web faces show the same one. Every built-in pack has three
+looks for every emotion. For Rocky's happy, that's a crescent "^ ^" smile, a bright
 open one, and squeezed cheeks; for sad, droopy eyes looking down, big
 watery puppy eyes, and a drooping slant. In the Faces tab, click an emotion
 to see its looks. In your own packs, **Add a look**, change it with the
@@ -808,7 +808,7 @@ from the emotion's main look. Over USB serial, `emo happy 2` shows happy's
 third look (0 is the main one).
 
 Each pack's `mouth` is `talk` (a mouth only while he talks), `always`, or
-`never`. Rocky's own face, Default, is `never`: just eyes, and they stretch a
+`never`. All the built-in packs are `never`: just eyes, and they stretch a
 little with his voice instead.
 
 The emotion list lives in `server/brain/faces.py` and the firmware's
