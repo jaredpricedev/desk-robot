@@ -85,6 +85,7 @@
             -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
   .vitals li { position: relative; display: flex; flex-direction: column; gap: 2px; min-width: 84px; padding: 10px 16px 10px 28px; }
   .vitals li + li { border-left: 1px solid var(--line); }
+  #moodv { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .vitals li::before { content: ""; position: absolute; left: 13px; top: 15px; width: 6px; height: 6px; border-radius: 50%; background: var(--line-strong); }
   .vitals li:has(.v.good)::before, .vitals li:has(.v.on)::before { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
   .vitals li:has(.v.warn)::before { background: var(--astro); box-shadow: 0 0 8px var(--astro); }
@@ -562,6 +563,7 @@
       <li><span class="k">Camera</span><span class="v" id="fps">—</span></li>
       <li><span class="k">Hull</span><span class="v" id="temp">—</span></li>
       <li><span class="k">Ears</span><span class="v" id="mic">—</span></li>
+      <li><span class="k">Mood</span><span class="v" id="moodv">—</span></li>
     </ul>
     <div class="server" id="serverbox" hidden>
       <span class="pill" id="serverpill" role="status">server —</span>
@@ -624,6 +626,15 @@
         <div class="card">
           <h2 class="label"><span>Face</span><span class="sub">tap one to show it</span></h2>
           <div class="faces plain" id="faces"></div>
+        </div>
+        <div class="card">
+          <h2 class="label"><span>Eye tricks</span><span class="sub">things real eyes can't do</span></h2>
+          <div class="faces plain" id="tricks"></div>
+          <form class="row" id="spellform" style="margin-top: 10px">
+            <label for="spelltext" class="visually-hidden">A word for his eyes to spell</label>
+            <input type="text" id="spelltext" placeholder="A word for his eyes…" maxlength="40" autocomplete="off">
+            <button type="submit">Spell it</button>
+          </form>
         </div>
         <div class="card">
           <h2 class="label"><span>Talk</span></h2>
@@ -1310,11 +1321,12 @@ const FaceKit = (() => {
       if (lively && look.fx.has("bounce")) bob -= Math.abs(Math.sin(this.frame * 0.18)) * 3;
       const sway = (lively && look.fx.has("wobble")) ? Math.sin(this.frame * 0.08) * 3 : 0;
       let cy = H / 2 + P.y + this.gazeY + bob;
-      if (this.talking) cy -= 2;
+      if (this.talking && P.mouth !== 2) cy -= 2;   // room for the mouth
       const gx = this.gazeX + this.jitter + sway;
       let hScale = 1 + this.pop * look.pop;
       hScale *= 1 - this.squint * 0.4;
       if (this.asleep) hScale += this.twitch * 2.5;
+      else if (P.mouth === 2) hScale *= 1 + this.mouth * 0.12;   // no mouth: the eyes swell with the voice
       let leftOuter, rightOuter;
       if (P.cyclops) {
         const cx = W / 2 + gx;
@@ -1528,6 +1540,22 @@ const FaceKit = (() => {
   }
   faceButtons(EMOTIONS);
   loadLivePack();
+  // Eye tricks (brain/eye_tricks.py): what each button plays, with its argument.
+  for (const [label, name, arg] of [
+    ["idea", "icon", "bulb"], ["love", "pupils", "heart"], ["stars", "icon", "star"], ["sun & moon", "icon", "sun moon"],
+    ["3 2 1", "count", "3"], ["clock", "clock"], ["orbit", "orbit"], ["swap", "swap"], ["peek", "peek"],
+    ["bounce", "bounce"], ["merge", "merge"], ["roll", "roll"], ["stack", "stack"], ["melt", "melt"], ["scan", "scan"],
+    ["loading", "loading"], ["listen", "listen"], ["glitch", "glitch"], ["stop", "stop"],
+  ]) {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = label;
+    b.onclick = () => act("trick", arg ? { name, arg } : { name });
+    $("tricks").appendChild(b);
+  }
+  $("spellform").onsubmit = ev => {
+    ev.preventDefault();
+    const text = $("spelltext").value.trim();
+    if (text) act("trick", { name: "spell", arg: text });
+  };
   // the face as status says it is right now
   function mirrorFace(s) {
     const sim = live.avatar; if (!sim) return;
@@ -1745,6 +1773,11 @@ const FaceKit = (() => {
     // the header: his face as it is now, and a word on what he's up to
     const doing = !linked ? "not connected" : s.speaking ? "talking" : s.thinking ? "thinking" : s.hearing ? "listening to you" : s.awake ? "awake" : "asleep";
     $("mood").textContent = linked && s.awake && s.emotion ? `${s.emotion} · ${doing}` : doing;
+    if (s.mood) {   // memory/mood.py: what he's like right now, and the numbers behind it
+      const m = s.mood, pct = (v) => Math.round(v * 100);
+      $("moodv").textContent = m.words && m.words.length ? m.words.join(", ") : "even";
+      $("moodv").title = `energy ${pct(m.energy)} · curiosity ${pct(m.curiosity)} · sass ${pct(m.sass)} · focus ${pct(m.focus_strictness)}` + (m.last ? ` · last: ${m.last.replace("emotion:", "")}` : "");
+    }
     $("bezel").className = "bezel" + (s.speaking ? " speaking" : !linked || !s.awake ? " dozing" : "");
     mirrorFace(s);
     if (s.emotions && s.emotions.join() !== EMOTIONS.join()) faceButtons(s.emotions);

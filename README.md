@@ -574,6 +574,84 @@ electronics. It's a helper, not a reason
 to leave a stove alone. The settings are the `WATCH_` ones in
 `server/brain/config.py`, and the code is `server/brain/watch.py`.
 
+### Eye tricks
+
+Rocky's face is only his two eyes, and they can do things real eyes can't.
+They melt into a word (**spell**) or into objects (**icon**: a light bulb
+for an idea, a sun and a moon, hearts...). The pupils can turn into an
+object too (**pupils**). They become a countdown (**count**) or the time
+(**clock**). They swing around each other (**orbit**), leapfrog (**swap**),
+dash off the screen and peek back in (**peek**), ricochet around
+(**bounce**), ooze into one big eye and split (**merge**), barrel-roll and go
+dizzy (**roll**), hop on top of each other (**stack**), melt into puddles
+(**melt**), flatten into a scanning visor (**scan**), become a spinner
+(**loading**) or equalizer bars (**listen**), or glitch like a bad signal
+(**glitch**).
+
+He uses them himself:
+
+- Now and then a reply carries one, like `[icon:bulb]` for an idea or
+  `[spell:YES]`. The model is told about them in its prompt (the text is
+  `PROMPT` in `server/brain/eye_tricks.py`), and the tag is never spoken.
+- While he looks at a picture his eyes become the visor. If an answer is
+  slow, they become the spinner after 1.4 seconds. Both end when he starts
+  talking.
+- As he starts talking, now and then (about 1 reply in 3, at most every 20
+  seconds) his eyes react with one of two tricks for his emotion: a sun or a
+  bounce when he's happy, melting or a teardrop when sad, a bolt or GRR when
+  angry, !? or a glitch when surprised, HMM when skeptical, heart pupils
+  for love, a barrel roll or ?? when confused, and so on. They're listed in
+  `REACTIONS` in `server/brain/eye_tricks.py`: change them or add more. How
+  often is `REACTION_CHANCE` and `REACTION_GAP_S` in `config.py`.
+- Starting a timer shows its length ("5:00"); when it ends he spells TIME'S UP.
+- When nothing's going on he does a small one by himself every minute or
+  two (swap, orbit, peek, roll...).
+
+You can play them from the dashboard's **Eye tricks** card (there's a box
+for a word to spell), or over USB serial: `trick spell HELLO`, `trick icon
+sun moon`, `trick loading ms=-1` (held until `trick stop`), or `trick` alone to
+list them. Turn them off
+with `EYE_TRICKS = False` in `server/brain/config.py`.
+
+They're drawn as shapes on the 128x64 screen's pixel grid, so the same
+frames work on the robot's OLED and, smooth at any size, on the web faces.
+Open http://localhost:8767/web/tricks.html to see each trick on a big
+screen, on a mock OLED, and at its real size. The robot's code is
+`firmware/src/eye_tricks.cpp`; the web's is `web/face.js`. They draw the same
+pixels, so change both together. It needs firmware 0.5.0 or later.
+
+### His mood
+
+Under his emotions, which change with every reply, Rocky has a mood that
+moves more slowly: energy, curiosity, sass and how strict he is about focus.
+What happens nudges it:
+
+- **His own replies:** excited ones lift his energy, sad and sleepy ones lower
+  it, curious ones make him more curious, and angry or skeptical ones make him
+  sassier.
+- **What you say:** talking to him or waking him lifts his energy a little.
+  "Thanks" or "good job" cheers him up and softens him, and "shut up" or
+  "you're useless" makes him sassy.
+- **What you do:** a wave, finishing a task, or a timer going off lifts his
+  energy. Getting caught on your phone in focus mode makes him stricter and
+  sassier about focus.
+
+Left alone, his mood settles back by half every 40 minutes. His energy settles
+toward the time of day: low before dawn, highest mid-morning, a dip after
+lunch, winding down in the evening. That includes time the brain was off, so
+he wakes up in the morning in a morning mood.
+
+The mood shows up in three places:
+
+- **How he talks:** it's given to the model in a few words, like "upbeat, a
+  bit cheeky". It changes his tone, never the facts.
+- **His eyes:** he plays eye reactions more often when he has energy.
+- **His head:** it sways more and faster while he talks when he has energy.
+
+The dashboard's status strip shows his mood; hover over it for the numbers.
+It's saved with his memory in `server/data/companion.db`. To change what moves his mood and
+how much, edit `EVENTS` and `ENERGY_BY_HOUR` in `server/memory/mood.py`.
+
 ## Make it your own
 
 Everything below is a dashboard setting or a one-file edit. None of it
@@ -716,6 +794,10 @@ confused) gives each eye a size, corner rounding, slanted top and bottom
 edges, an upper lid and a cheek, plus where the eyes look and which
 flourishes play. The robot keeps the pack in flash. To share a pack with
 everyone, put it in `server/faces/` and open a pull request.
+
+Each pack's `mouth` is `talk` (a mouth only while he talks), `always`, or
+`never`. Rocky's own face, Default, is `never`: just eyes, and they stretch a
+little with his voice instead.
 
 The emotion list lives in `server/brain/faces.py` and the firmware's
 `face.cpp`; the model chooses from it on every reply. The dashboard's

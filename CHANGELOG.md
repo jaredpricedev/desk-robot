@@ -3,6 +3,33 @@
 Each version of the robot is a git tag and a GitHub Release. `main` is the
 latest work. A video matches the tagged version it was made with.
 
+## Unreleased
+
+Software and firmware 0.5.0:
+
+- Eye tricks: his eyes can do things real eyes can't. They melt into words
+  and objects, turn their pupils into hearts or stars, count down, show the
+  time, orbit and leapfrog each other, peek in from off screen, bounce, ooze
+  into one eye and split, barrel-roll, stack, melt into puddles, become a
+  scanning visor, a spinner or equalizer bars, and glitch. Seventeen in all,
+  on the robot's 128x64 OLED and on the web faces alike.
+- He uses them himself: a trick tag in a reply (`[icon:bulb]`,
+  `[spell:YES]`), the visor while he looks at a picture, a spinner when an
+  answer is slow, a timer's length when it starts and TIME'S UP when it
+  ends, and a small one by himself now and then when nothing's going on.
+- Reactions: every emotion has two eye tricks (`REACTIONS` in
+  `server/brain/eye_tricks.py`), and about one reply in three his eyes do
+  one as he starts talking.
+- The dashboard has an Eye tricks card, the firmware a `trick` serial
+  command, and http://localhost:8767/web/tricks.html shows every trick.
+- His mood moves now. His replies, what you say to him (thanks, or "shut
+  up"), waves, finished tasks and focus mode nudge his energy, curiosity,
+  sass and strictness about focus, and it settles back over time, his
+  energy following the time of day. It colors how he talks, how often his
+  eyes react and how much his head sways, and the dashboard shows it.
+- Rocky's face is just eyes now: no mouth. They stretch a little with his
+  voice instead.
+
 ## v2.2 - 2026-11-24
 
 Software:

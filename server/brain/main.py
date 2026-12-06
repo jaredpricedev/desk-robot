@@ -39,6 +39,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import secrets
 import sys
@@ -48,12 +49,12 @@ import time
 import websockets
 
 from hub import HubRegistry, PresenceManager, WakeArbitrator, extract_token, make_envelope, parse_message
-from memory import MemoryStore, MoodVector
+from memory import MemoryStore, Mood, events_in_words
 from tools import HomeAssistantClient, TOOL_SCHEMAS, TaskTracker, TimerManager, build_tool_actions
 from vision import GuestModeManager, IdentityRecognizer, ProactiveTriggerEngine, ShowAndTellPipeline
 from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
-from . import computer, config, decisions, drawing, faces, mouth, personality, pictionary, settings
+from . import computer, config, decisions, drawing, eye_tricks, faces, mouth, personality, pictionary, settings
 from . import focus as focus_mode
 from . import watch as watch_mode
 from .body import Body
@@ -83,7 +84,7 @@ timer_manager = TimerManager(active_room_provider=lambda: hub_registry.active_ro
 fast_path_router = FastPathRouter(ha_client, timer_manager, task_tracker)
 presence_manager = PresenceManager(hub_registry, idle_sleep_s=config.PRESENCE_IDLE_SLEEP_S)
 memory_store = MemoryStore(config.COMPANION_DB_PATH)
-mood_vector: MoodVector = memory_store.load_mood()
+mood = Mood(*memory_store.load_mood_state())   # his mood: things nudge it, it settles back (memory/mood.py)
 recognizer = IdentityRecognizer(memory_store)
 proactive_engine = ProactiveTriggerEngine()
 guest_modes = GuestModeManager()
@@ -161,6 +162,12 @@ async def send_to_robot(payload: dict) -> bool:
             make_envelope("choreography", room, {kind: float(payload["deg"])}),
             device_types={"magic_mirror", "dashboard"},
         )
+    elif kind == "trick":
+        # An eye trick (brain/eye_tricks.py): the mirror and dashboard faces do it too.
+        web = {"trick": payload.get("name")}
+        web.update({k: payload[k] for k in ("arg", "ms") if k in payload})
+        web_sent = await hub_registry.broadcast(make_envelope("choreography", room, web),
+                                                device_types={"magic_mirror", "dashboard"})
     elif kind == "asleep":
         asleep_on = bool(payload.get("on"))
         if asleep_on:
@@ -969,6 +976,7 @@ async def focus_react(event: str) -> None:
     in his own words, and talk nearby doesn't cut him off. Awake for it, so his body language plays (during the
     session he still doesn't answer what's said: _handle_heard)."""
     global awake_until
+    feel({"nag": "phone_caught", "praise": "phone_down", "done": "focus_done"}.get(event, ""))
     awake_until = max(awake_until, time.time() + config.AWAKE_SECONDS)
     await wake_up()
     if event == "nag" and tracker is not None and not tracker.enabled:
@@ -1070,7 +1078,7 @@ def _build_brain_context() -> str:
         memory_store.build_context_prompt(
             task_tracker=task_tracker,
             active_user=active_user_name,
-            mood=mood_vector,
+            mood=mood.now(),
         )
     ]
     guest_overlay = guest_modes.prompt_overlay()
@@ -1082,6 +1090,8 @@ def _build_brain_context() -> str:
 async def _handle_text_command(cmd_text: str, room_id: str) -> None:
     """Handle tap-to-talk or typed dashboard commands via Guest Mode, Fast Path, else LLM."""
     global awake_until
+    for event in events_in_words(cmd_text):
+        feel(event)
     gm = guest_modes.detect_command(cmd_text)
     if gm is not None:
         action, mode = gm
@@ -1135,6 +1145,8 @@ async def _on_timer_fire(rec, fire_room: str) -> None:
     )
     await wake_up()
     await send_to_robot({"type": "emotion", "name": "excited"})
+    feel("timer_done")
+    await play_trick("spell", "TIME'S UP")
     await say(f"Time's up! Your {rec.label} is done.")
     await _broadcast_hub_state()
 
@@ -1358,6 +1370,10 @@ class SpokenReply:
     def __init__(self, loop: asyncio.AbstractEventLoop, timeline: Timeline) -> None:
         self.loop = loop
         self.tl = timeline
+        self.started = False             # his voice has started (or there will be none)
+        self.emotion = "neutral"         # the reply's emotion, once the model has said it
+        self.felt: set[str] = set()      # emotions this reply has moved his mood with
+        self.tagged = False              # the reply asks for an eye trick itself ([icon:bulb]...)
         self.leveler = mouth.Leveler()  # one per reply: steady loudness across its sentences
         self.sentences: queue.Queue[str | None] = queue.Queue()
         self.audio: queue.Queue[bytes | None] = queue.Queue()
@@ -1418,6 +1434,10 @@ class SpokenReply:
         # Called from the brain thread as soon as the reply's emotion is known.
         if self.cancel.is_set():
             return
+        self.emotion = name
+        if name not in self.felt:
+            self.felt.add(name)
+            feel("emotion:" + name)
         self.tl.mark("face")
         asyncio.run_coroutine_threadsafe(send_to_robot({"type": "emotion", "name": name}), self.loop)
 
@@ -1429,6 +1449,8 @@ class SpokenReply:
                 if self.cancel.is_set():
                     break
                 spoken_sentence, cues = parse_stage_directions(sentence)
+                if any("trick" in c.payload for c in cues):
+                    self.tagged = True
                 if cues:
                     target_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
                     est_dur = max(0.3, len(spoken_sentence.split()) * 0.35)
@@ -1494,6 +1516,7 @@ class SpokenReply:
                 return False
             await asyncio.wait({get}, timeout=0.05)
         first = get.result()
+        self.started = True
         if first is None or self.cancel.is_set():
             return not self.cancel.is_set()  # nothing to say (or aborted)
         global speech_now
@@ -1701,6 +1724,7 @@ async def gesture_seen(name: str) -> None:
     if time.time() < awake_until:
         return   # awake already: nothing to do
     print(f"(saw a wave — {config.ROBOT_NAME} wakes up)")
+    feel("wave")
     awake_until = time.time() + config.AWAKE_SECONDS
     await wake_up()
     await send_to_robot({"type": "emotion", "name": "surprised"})
@@ -1747,6 +1771,7 @@ async def converse(question: str, ended_at: float | None = None, heard_at: float
     reply.think_and_speak(question, jpeg, camera_wanted, notes, passive)
     if body is not None:
         body.ponder()   # after the picture: a glance up while he thinks
+    working = asyncio.ensure_future(_working_eyes(reply, looking=camera_wanted and jpeg is not None))
     global thinking
     thinking = True
     try:
@@ -1756,6 +1781,9 @@ async def converse(question: str, ended_at: float | None = None, heard_at: float
         finished = True
     finally:
         thinking = False
+        reply.started = True
+        with contextlib.suppress(Exception):
+            await working
         if body is not None:
             body.quiet()
     if not finished:
@@ -1769,6 +1797,76 @@ async def converse(question: str, ended_at: float | None = None, heard_at: float
     awake_until = max(awake_until, time.time() + config.AWAKE_SECONDS)   # a drawing may keep him up longer
     tl.report()
     return True
+
+
+async def _working_eyes(reply: "SpokenReply", looking: bool) -> None:
+    """His eyes while he works on a reply: a visor scanning across while he looks at a picture, or, if the answer
+    is slow to come, a spinner made of his two eyes. Both end (they morph back) as his voice starts. If neither
+    showed, now and then his eyes react as he starts talking, with a trick for his emotion."""
+    if not config.EYE_TRICKS:
+        return
+    shown = False
+    if not looking:
+        for _ in range(int(config.TRICK_THINKING_AFTER_S / 0.05)):
+            if reply.started:
+                break
+            await asyncio.sleep(0.05)
+    if not reply.started:
+        shown = await send_to_robot(eye_tricks.message("scan" if looking else "loading", ms=-1))
+    while not reply.started:
+        await asyncio.sleep(0.05)
+    if shown:
+        await send_to_robot(eye_tricks.message("stop"))
+    elif reply.spoken and not reply.cancel.is_set():
+        await _react(reply.emotion, reply.tagged)
+
+
+_last_reaction = -1e9   # time.monotonic() of his last reaction
+
+
+async def _react(emotion: str, tagged: bool = False) -> bool:
+    """Now and then (REACTION_CHANCE, at most every REACTION_GAP_S) a trick for his emotion: eye_tricks.REACTIONS.
+    Not when the reply asks for a trick of its own."""
+    global _last_reaction
+    now = time.monotonic()
+    chance = config.REACTION_CHANCE * (0.4 + mood.now().energy)   # livelier when he has energy
+    if tagged or now - _last_reaction < config.REACTION_GAP_S or random.random() >= chance:
+        return False
+    msg = eye_tricks.reaction(emotion)
+    if msg is None:
+        return False
+    _last_reaction = now
+    return await send_to_robot(msg)
+
+
+def feel(event: str) -> None:
+    """Something happened that moves his mood (memory/mood.py, EVENTS): nudge it, keep it, show it. From any thread."""
+    try:
+        on_loop = asyncio.get_running_loop() is main_loop
+    except RuntimeError:
+        on_loop = False
+    if not on_loop:
+        if main_loop is not None:
+            main_loop.call_soon_threadsafe(feel, event)
+        return
+    if not mood.feel(event):
+        return
+    with contextlib.suppress(Exception):
+        memory_store.save_mood(mood.vector)
+    if body is not None:
+        body.energy = mood.vector.energy
+
+
+async def play_trick(name: str, arg=None, ms: int = 0) -> bool:
+    """An eye trick on the robot and the web faces (brain/eye_tricks.py)."""
+    if not config.EYE_TRICKS:
+        return False
+    return await send_to_robot(eye_tricks.message(name, arg, ms))
+
+
+def _clock_text(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
 
 
 async def say(text: str) -> bytes:
@@ -1838,6 +1936,7 @@ def console_state() -> dict:
         "awake_for": max(0.0, awake_until - now),
         "emotion": current_emotion,
         "emotions": config.EMOTIONS,
+        "mood": mood.snapshot(),
         "notices": perception.summary() if perception is not None and config.PERCEPTION else None,
         "voice": {k: getattr(config, k) for k in VOICE_TUNABLE},
         "head_held": head_held,
@@ -1895,6 +1994,13 @@ async def _console_command(action: str, payload: dict) -> dict:
         await send_to_robot({"type": "emotion", "name": name})
     elif action == "face_restore":
         await send_face_pack()
+    elif action == "trick":
+        # The dashboard's trick buttons: {"name": "spell", "arg": "HI"}; name "stop" ends one.
+        msg = eye_tricks.message(str(payload.get("name") or ""), payload.get("arg"), int(payload.get("ms") or 0))
+        if time.time() >= awake_until and msg["name"] != "stop":
+            awake_until = time.time() + config.AWAKE_SECONDS
+            await wake_up()
+        await send_to_robot(msg)
     elif action == "head":
         pan = _number(payload, "pan", -config.TRACK_PAN_LIMIT, config.TRACK_PAN_LIMIT)
         tilt = _number(payload, "tilt", config.TRACK_TILT_MIN, config.TRACK_TILT_MAX)
@@ -2171,6 +2277,10 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         return
     print(f"{config.HUMAN_NAME}: {text}")
     eyes.last_heard = text
+    if woke and started_at >= awake_until:
+        feel("woken")
+    for event in events_in_words(question):
+        feel(event)
     watcher.heard()   # your answer to "the water is boiling!": no more reminders
     awake_until = time.time() + config.AWAKE_SECONDS  # anything you say keeps him up
     norm = normalize(text)
@@ -2295,6 +2405,7 @@ async def main() -> None:
         leveler_factory=mouth.Leveler,
     )
     timer_manager.on_fire = _on_timer_fire
+    timer_manager.on_start = lambda rec: play_trick("spell", _clock_text(rec.duration_s), 2500)   # "5:00"
     timer_manager.on_change = lambda _timers: _broadcast_hub_state()
 
     def _on_wake_grant(res) -> None:
@@ -2304,6 +2415,8 @@ async def main() -> None:
     wake_arbitrator.on_result = _on_wake_grant
     tracker = Tracker(eyes, lambda p, t, on: loop.call_soon_threadsafe(head_moves.put_nowait, (p, t, on)))
     body = Body(send_to_robot, tracker)
+    body.energy = mood.now().energy
+    task_tracker.on_complete = lambda _task: feel("task_done")
     dancer = Dancer(send_to_robot, tracker)
     dancer.ready = lambda: not thinking and not speaking_now()
     dancer.before = _before_dancing
@@ -2346,7 +2459,7 @@ async def main() -> None:
             wake_arbitrator.cancel()
             timer_manager.shutdown()
             task_tracker.close()
-            memory_store.save_mood(mood_vector)
+            memory_store.save_mood(mood.now())
             memory_store.close()
             voice_task.cancel()
             doze_task.cancel()
