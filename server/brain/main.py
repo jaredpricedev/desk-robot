@@ -272,7 +272,7 @@ async def _init_desk_robot(client) -> None:
 
 
 async def handle_robot(websocket: websockets.ServerConnection) -> None:
-    global robot_socket, roam_moving_until, robot_peer, robot_heard_at, robot_fw, _greeting
+    global robot_socket, roam_moving_until, robot_peer, robot_heard_at, robot_fw, _greeting, awake_until
     peer = websocket.remote_address[0] if websocket.remote_address else "?"
     # Anyone on the WiFi can reach this port, so the first message must be a
     # `hello` (V2 firmware) or `register` (Phase 1 envelope) carrying the shared

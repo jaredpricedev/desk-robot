@@ -1098,7 +1098,8 @@
       if (payload.emo) this.setEmotion(payload.emo);
       if (typeof payload.asleep === "boolean") this.setAsleep(payload.asleep);
       this.setPose(payload.pan, payload.tilt);
-      if (payload.trick) this.play(payload.trick, payload.arg, payload.ms);
+      if (payload.trick === "stop") this.stopTrick(false);
+      else if (payload.trick) this.play(payload.trick, payload.arg, payload.ms);
     }
 
     setTalking(on, level) {
@@ -1112,7 +1113,9 @@
 
     /** Play a trick (COMPANION_TRICKS). arg: its text / object / number. ms: hold this long (< 0: until stopTrick). */
     play(name, arg, ms) {
-      const tr = TRICKS[String(name || "").toLowerCase()];
+      const key = String(name || "").toLowerCase();
+      if (key === "stop") { this.stopTrick(false); return true; }
+      const tr = TRICKS[key];
       if (!tr || this.asleep) return false;
       const s = tr.prep ? tr.prep(arg, ms) : {};
       let hold = tr.hold;
