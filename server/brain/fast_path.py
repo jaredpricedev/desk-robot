@@ -18,7 +18,7 @@ from typing import Any
 from tools.calendar_ics import CalendarClient
 from tools.conversions import try_convert_or_math
 from tools.home_assistant import HomeAssistantClient
-from tools.reminders import ReminderManager, parse_clock_time
+from tools.reminders import REPEAT_WORDS_RE, ReminderManager, parse_repeat, parse_when
 from tools.tasks import TaskTracker
 from tools.timers import TimerManager, format_duration
 from tools.weather import WeatherClient
@@ -193,6 +193,16 @@ _SOUND_VOLUME_RE = re.compile(
     r"(?P<dir4>louder|quieter|softer))(?:\s+please)?[.!?]*$",
     re.IGNORECASE,
 )
+_SNOOZE_RE = re.compile(
+    r"^(?:please\s+)?(?:snooze(?:\s+(?:it|that|the\s+alarm|alarm))?(?:\s+for\s+(?P<dur>[a-z0-9 ]+?))?|"
+    r"(?P<more>\d+|a\s+few|five|ten|two|three|fifteen)\s+more\s+minutes?)(?:\s+please)?[.!?]*$",
+    re.IGNORECASE,
+)
+_ALARM_OFF_RE = re.compile(
+    r"^(?:i'?m\s+(?:up|awake)(?:\s+now)?|(?:stop|turn\s+off|dismiss|silence|kill)\s+(?:the\s+|that\s+)?alarm|"
+    r"alarm\s+off|okay\s+i'?m\s+up)[.!?]*$",
+    re.IGNORECASE,
+)
 _SOUND_STATUS_RE = re.compile(r"^what(?:'s|\s+is)\s+(?:playing|this\s+(?:song|music|station)|(?:this\s+)?station)(?:\s+(?:now|right\s+now))?[?!.]*$",
                               re.IGNORECASE)
 
@@ -310,12 +320,27 @@ class FastPathRouter:
             what_now = f"{res['title'].lower()} sounds" if kind == "sleep" else res["title"]
             return FastPathResult(True, "sound_play", f"Playing {what_now}{where}{length}.", "happy", res)
 
-        playing = None
-        if _SOUND_STOP_RE.match(text) or _SOUND_RESUME_RE.match(text) or _SOUND_VOLUME_RE.match(text) \
-                or _SOUND_STATUS_RE.match(text):
-            playing = self.sound({"action": "status"}, room_id)
-        else:
+        snooze, off = _SNOOZE_RE.match(text), _ALARM_OFF_RE.match(text)
+        if not (snooze or off or _SOUND_STOP_RE.match(text) or _SOUND_RESUME_RE.match(text)
+                or _SOUND_VOLUME_RE.match(text) or _SOUND_STATUS_RE.match(text)):
             return None
+        playing = self.sound({"action": "status"}, room_id)
+        ringing = playing.get("ok") and playing.get("kind") == "alarm"
+
+        if snooze:
+            if not ringing:
+                return FastPathResult(True, "alarm_snooze", "No alarm is ringing.", "neutral", playing)
+            raw = snooze.group("dur") or (f"{snooze.group('more')} minutes" if snooze.group("more") else "")
+            raw = raw.replace("a few", "five")
+            seconds = parse_duration_seconds(raw) if raw else None
+            res = self.sound({"action": "snooze", "seconds": seconds or 9 * 60}, room_id)
+            return FastPathResult(True, "alarm_snooze", f"Snoozed until {res.get('until_str', 'later')}.", "sleepy", res)
+        if ringing and (off or _SOUND_STOP_RE.match(text)):
+            res = self.sound({"action": "stop"}, room_id)
+            nxt = f" Next one {res['next_str']}." if res.get("next_str") else ""
+            return FastPathResult(True, "alarm_off", "Alarm off." + nxt, "happy", res)
+        if off:
+            return FastPathResult(True, "alarm_off", "No alarm is ringing.", "neutral", playing)
 
         m_stop = _SOUND_STOP_RE.match(text)
         if m_stop:
@@ -386,18 +411,21 @@ class FastPathRouter:
         m_alarm = _ALARM_RE.match(text)
         if m_alarm:
             when = (m_alarm.group("when") or m_alarm.group("when2") or "").strip()
-            fire_at = parse_clock_time(when)
+            fire_at = self._when(when)
             if fire_at is None:
                 return None
-            rec = self.reminders.add_reminder("Alarm", fire_at, kind="alarm", room_id=room_id)
-            return FastPathResult(True, "reminder_add", f"Alarm set for {rec['fire_time_str']}.", "happy", {"reminder": rec})
+            rec = self.reminders.add_reminder("Alarm", fire_at, kind="alarm", room_id=room_id, repeat=parse_repeat(when))
+            return FastPathResult(True, "reminder_add", f"Alarm set for {rec['when_str']}.", "happy", {"reminder": rec})
 
         m_rem = _REMINDER_AT_RE.match(text)
         if m_rem:
             body = m_rem.group("body")
-            fire_at = parse_clock_time(body)
+            fire_at = self._when(body)
             if fire_at is None:
                 return None
+            repeat = parse_repeat(body)
+            body = REPEAT_WORDS_RE.sub("", body)
+            body = re.sub(r"\bon\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", "", body, flags=re.I)
             # Strip the time expression to isolate the reminder title
             title = re.sub(
                 r"\b(?:tomorrow\s+)?(?:at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|"
@@ -407,15 +435,21 @@ class FastPathRouter:
                 flags=re.IGNORECASE,
             )
             title = re.sub(r"^(?:to\s+)+", "", " ".join(title.split()).strip(), flags=re.IGNORECASE).strip() or "Reminder"
-            rec = self.reminders.add_reminder(title, fire_at, kind="reminder", room_id=room_id)
+            rec = self.reminders.add_reminder(title, fire_at, kind="reminder", room_id=room_id, repeat=repeat)
+            w = rec["when_str"]
+            at = f"at {w}" if w[0].isdigit() else (w if w.startswith("tomorrow") else f"on {w}")
             return FastPathResult(
                 True,
                 "reminder_add",
-                f"Got it. I'll remind you to {rec['title']} at {rec['fire_time_str']}.",
+                f"Got it. I'll remind you to {rec['title']} {at}.",
                 "happy",
                 {"reminder": rec},
             )
         return None
+
+    @staticmethod
+    def _when(text: str) -> float | None:
+        return parse_when(text)
 
     # ── Calendar ──────────────────────────────────────────────────────────────
 

@@ -551,7 +551,7 @@
     })), "Nothing on the list");
     const today = state.calendar.map((e) => ({ time: e.all_day ? "All day" : e.time_str, text: e.summary }))
       .concat(state.reminders.map((r) => ({
-        time: r.fire_time_str,
+        time: r.when_str || r.fire_time_str,
         text: r.kind === "alarm" ? "Alarm" : r.title,
       })));
     renderMirrorList("mirror-agenda", today.slice(0, 5), "Nothing scheduled");

@@ -103,11 +103,11 @@ def _line(intent: str, data: dict[str, Any], plain: str, rng: random.Random) -> 
         ], rng)
     if intent == "reminder_add":
         r = data["reminder"]
-        when = r["fire_time_str"]
+        when = r.get("when_str") or r["fire_time_str"]
         if r.get("kind") == "alarm":
             return _pick("alarm", [f"Alarm, {when}. I wake you. Loud.", f"{when}, alarm. Sleep good, human.",
-                                   f"Yes. Alarm at {when}. I not forget."], rng)
-        return _pick(intent, [f"{when}, I remind you: {r['title']}.", f"Yes. {r['title'].capitalize()}, at {when}. I not forget.",
+                                   f"Yes. Alarm, {when}. I not forget."], rng)
+        return _pick(intent, [f"{when}, I remind you: {r['title']}.", f"Yes. {r['title'].capitalize()}, {when}. I not forget.",
                               f"Remember for you: {r['title']}, {when}. Easy."], rng)
     if intent == "memory_save":
         return _pick(intent, ["Remember. Is in my memory now, safe.", "Yes. I keep that.", "Saved, in Rocky brain. Good brain."], rng)
@@ -142,3 +142,15 @@ def timer_done(label: str, rng: random.Random | None = None) -> str:
         return _pick("timer_done", ["Time! Timer done, human.", "Clock say done. Time up!", "Ding! Is time."], rng)
     return _pick("timer_done", [f"Time! {label.capitalize()}, done.", f"{label.capitalize()}! Clock say time up.",
                                 f"Human! {label.capitalize()} is ready. Time up."], rng)
+
+
+def alarm_ring(label: str, hour: int, rng: random.Random | None = None) -> str:
+    """What he says as an alarm goes off."""
+    rng = rng or random
+    what = "" if label.strip().lower() in ("alarm", "") else f" {label.strip().rstrip('.')}."
+    if 4 <= hour < 11:
+        lines = ["Alarm! Morning, human. Sun is up, you up too.", "Wake up, wake up! Is morning. Good morning!",
+                 "Alarm! Human sleep over. Day start now."]
+    else:
+        lines = ["Alarm! Alarm!", "Alarm, human! Time now.", "Is time! Alarm!"]
+    return _pick("alarm_ring", lines, rng) + what

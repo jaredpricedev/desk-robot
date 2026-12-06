@@ -1276,7 +1276,16 @@ async def _on_reminder_fire(item: dict, fire_room: str) -> None:
     await send_to_robot({"type": "emotion", "name": "excited"})
     feel("timer_done")
     await play_trick("spell", "ALARM!" if kind == "alarm" else label[:18].upper())
-    spoken = f"Alarm! {label}." if kind == "alarm" else f"Reminder: {label}."
+    if kind == "alarm":
+        # It rings until "stop", "I'm up" or "snooze" (or ALARM_RING_MINUTES), pausing while he talks.
+        global _ringing
+        sink = _sound_sink()
+        if sink is not None:
+            _ringing = item
+            await jukebox.play(sound.Playing("alarm", "alarm", until=time.time() + config.ALARM_RING_MINUTES * 60), sink)
+        spoken = house_voice.alarm_ring(label, time.localtime().tm_hour) if not config.CHARACTER else f"Alarm! {label}."
+    else:
+        spoken = f"Reminder: {label}."
     await say(spoken)
     await _broadcast_hub_state()
 
@@ -1578,6 +1587,7 @@ async def _answer_text_command(cmd_text: str, room_id: str) -> None:
 
 
 # ── Music and sleep sounds (brain/sound.py) ─────────────────────────────────────────────────────────────────────
+_ringing: dict | None = None   # the alarm ringing now (a reminders row), for "snooze" and "stop"
 _voice_on = None   # where his voice is playing right now: "robot", a screen's websocket, "computer", or None
 
 
@@ -1646,7 +1656,8 @@ def _sound_sink() -> sound.Sink | None:
 
 
 async def _sound_request(cmd: dict, room_id: str) -> dict:
-    """The fast path's music and sleep-sound commands (see FastPathRouter._try_sound)."""
+    """The fast path's music, sleep-sound and ringing-alarm commands (see FastPathRouter._try_sound)."""
+    global _ringing
     action = cmd.get("action")
     if action == "play":
         sink = _sound_sink()
@@ -1659,8 +1670,24 @@ async def _sound_request(cmd: dict, room_id: str) -> dict:
         seconds = cmd.get("seconds") or (config.SLEEP_SOUNDS_MINUTES * 60 if kind == "sleep" else 0)
         await jukebox.play(sound.Playing(kind, name, url, time.time() + seconds if seconds else 0.0), sink)
         return {"ok": True, **(jukebox.status() or {}), "seconds": seconds}
+    if action == "snooze":
+        item, _ringing = _ringing, None
+        if jukebox.now is None or jukebox.now.kind != "alarm":
+            return {"ok": False}
+        await jukebox.stop()
+        seconds = float(cmd.get("seconds") or 9 * 60)
+        title = (item or {}).get("title") or "Alarm"
+        rec = await asyncio.to_thread(reminder_manager.add_reminder, title, time.time() + seconds, kind="alarm",
+                                      room_id=room_id)
+        await _broadcast_hub_state()
+        return {"ok": True, "seconds": seconds, "until_str": rec["fire_time_str"]}
     if action == "stop":
-        return {"ok": await jukebox.stop()}
+        item = _ringing if (jukebox.now is not None and jukebox.now.kind == "alarm") else None
+        _ringing = None
+        res = {"ok": await jukebox.stop()}
+        if item is not None and item.get("next_str"):
+            res["next_str"] = item["next_str"]    # a repeating alarm: when it's back
+        return res
     if action == "resume":
         ok = await jukebox.resume()
         return {"ok": ok, **(jukebox.status() or {})}

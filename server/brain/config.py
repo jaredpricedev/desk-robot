@@ -195,6 +195,7 @@ PROACTIVE_MIN_GAP_S = 1200        # at most one unprompted line in this long
 # Music and sleep sounds (brain/sound.py): "play some jazz", "rain sounds for an hour", "stop the music".
 MUSIC_VOLUME = 0.6                 # 0..1, on top of the speaker volume; "turn it up/down" changes it
 SLEEP_SOUNDS_MINUTES = 60          # sleep sounds stop (fading out) after this long unless you say; 0 = never
+ALARM_RING_MINUTES = 10            # an alarm rings this long unless stopped or snoozed
 # More radio stations, besides the SomaFM ones built in: {"name": {"url": "https://...mp3", "words": ["jazz"]}}.
 # "words" are what you might call it ("play some <word>"). The robot needs ffmpeg for radio; screens don't.
 RADIO_STATIONS: dict = {}

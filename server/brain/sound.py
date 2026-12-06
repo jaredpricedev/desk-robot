@@ -159,13 +159,26 @@ def make_loop(name: str, seconds: float = 24.0, seed: int = 7) -> np.ndarray:
     return out.astype(np.float32)
 
 
+def make_chime(seconds: float = 6.0) -> np.ndarray:
+    """The alarm: three rising bell notes, twice, then a breath. Loops."""
+    n = int(seconds * RATE)
+    out = np.zeros(n, dtype=np.float64)
+    t = np.arange(int(1.2 * RATE)) / RATE
+    for start, freq in ((0.0, 659.25), (0.32, 783.99), (0.64, 1046.5), (1.6, 659.25), (1.92, 783.99), (2.24, 1046.5)):
+        bell = (np.sin(2 * np.pi * freq * t) + 0.35 * np.sin(2 * np.pi * 2.76 * freq * t) * np.exp(-t * 9)
+                + 0.2 * np.sin(2 * np.pi * 5.4 * freq * t) * np.exp(-t * 16))
+        env = np.exp(-t * 3.2) * np.minimum(1, t * 400)       # a soft strike, then ringing out
+        _place(out, int(start * RATE), bell * env * 0.22)
+    return out.astype(np.float32)
+
+
 _loops: dict[str, np.ndarray] = {}
 
 
 def sleep_frames(name: str) -> Iterator[bytes]:
     """Endless 100 ms frames (s16le) of a sleep sound."""
     if name not in _loops:
-        _loops[name] = make_loop(name)
+        _loops[name] = make_chime() if name == "alarm" else make_loop(name)
     pcm = (np.clip(_loops[name], -1, 1) * 32767).astype("<i2")
     pos = 0
     while True:
@@ -228,7 +241,7 @@ class RadioFrames:
 
 @dataclass
 class Playing:
-    kind: str                 # "radio" or "sleep"
+    kind: str                 # "radio", "sleep" or "alarm"
     name: str                 # "sonic universe", "rain"
     url: str = ""
     until: float = 0.0        # time.time() it stops (fading out first); 0: until stopped
@@ -298,7 +311,8 @@ class Jukebox:
             self._radio.close()
             self._radio = None
         if was is not None and sink is not None:
-            self.paused_at, self._paused_sink = (was, sink) if keep_for_resume else (None, None)
+            keep = keep_for_resume and was.kind != "alarm"   # "resume" never brings an alarm back
+            self.paused_at, self._paused_sink = (was, sink) if keep else (None, None)
             try:
                 await sink.stop()
             except Exception:
@@ -346,7 +360,7 @@ class Jukebox:
             await asyncio.sleep(1.0)
 
     async def _pump(self, playing: Playing, sink: Sink) -> None:
-        frames = sleep_frames(playing.name) if playing.kind == "sleep" else None
+        frames = sleep_frames(playing.name) if playing.kind != "radio" else None
         started = False
         t0, sent = time.monotonic(), 0
         try:
