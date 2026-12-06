@@ -341,3 +341,11 @@ TRACK_TILT_SPEED, TRACK_TILT_ACCEL = 160.0, 600.0   # = TILT_MAX_SPEED, TILT_ACC
 
 # How many conversation turns to remember before forgetting the oldest.
 MAX_HISTORY_TURNS = 20
+
+# ── Whole-Home Companion Hub & Voice (Phase 1) ───────────────────────────────
+DEFAULT_ROOM_ID = os.environ.get("DEFAULT_ROOM_ID") or "office"
+WAKE_ARBITRATION_MS = 300        # multi-room wake_detected arbitration window (ms)
+VOICE_BACKEND = os.environ.get("VOICE_BACKEND") or "cascaded"  # "cascaded" or "realtime"
+REFLEX_EMO = "thinking"          # immediate <100 ms reflex on vad_end
+REFLEX_TILT = 10                 # head tilt degrees for vad_end reflex
+REFLEX_SFX = "chirp_01"          # optional short reflex sound cue

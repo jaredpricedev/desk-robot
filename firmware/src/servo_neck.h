@@ -29,6 +29,9 @@ class ServoNeck {
              float gearRatio = 1.0f);
 
   void setTarget(float deg);
+  // Ease-in/ease-out cubic (smoothstep) interpolation to `deg` over `durationMs`.
+  // Used by choreography, reflexes, and idle glances; continuous tracking still uses setTarget().
+  void setTargetEased(float deg, uint32_t durationMs);
   // Calibration only: drive straight to a head angle, ignoring the limits (but
   // not past the servo's own +-90). Use it to find which way the servo turns and
   // where its travel ends before trusting the limits.
@@ -37,7 +40,7 @@ class ServoNeck {
   // under the head's weight when the other axis swings; call this while the
   // other axis is moving.
   void hold();
-  bool moving() const { return fabsf(targetDeg_ - currentDeg_) > 0.25f || fabsf(velocity_) > 1.0f; }
+  bool moving() const { return easing_ || fabsf(targetDeg_ - currentDeg_) > 0.25f || fabsf(velocity_) > 1.0f; }
   float current() const { return currentDeg_; }
   // Live tuning (console `motion pan|tilt <maxSpeed> <accel>`); head deg/s and deg/s^2.
   void setMotion(float maxSpeed, float accel) { maxSpeed_ = maxSpeed; accel_ = accel; }
@@ -87,6 +90,10 @@ class ServoNeck {
 
   float currentDeg_ = 0;
   float targetDeg_ = 0;
+  bool easing_ = false;
+  float easeStartDeg_ = 0;
+  uint32_t easeStartMs_ = 0;
+  uint32_t easeDurationMs_ = 0;
   bool attached_ = false;   // pulses going out on the pin
   int mcpwmCode_ = -1;      // MCPWM output claimed once at begin (unit*10+timer*2+op), 999 = LEDC
   uint32_t settledSinceMs_ = 0;

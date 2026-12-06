@@ -3,7 +3,10 @@
 #include <ArduinoJson.h>
 #include <WiFi.h>
 
-#include "config.h"   // FW_VERSION
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#include "config.h"   // FW_VERSION, ROOM_ID
 
 const char* resetReason();   // main.cpp
 
@@ -111,8 +114,34 @@ void Link::sendState(float panDeg, const char* emotion) {
   if (!connected_) return;
   JsonDocument doc;
   doc["type"] = "state";
+  doc["room_id"] = ROOM_ID;
   doc["pan"] = panDeg;
   doc["emotion"] = emotion;
+  String out;
+  serializeJson(doc, out);
+  sendJson(out);
+}
+
+void Link::sendBargeIn(const char* reason) {
+  if (!connected_) return;
+  JsonDocument doc;
+  doc["type"] = "barge_in";
+  doc["room_id"] = ROOM_ID;
+  doc["ts"] = millis() / 1000.0;
+  doc["payload"]["reason"] = reason ? reason : "barge_in";
+  String out;
+  serializeJson(doc, out);
+  sendJson(out);
+}
+
+void Link::sendWakeDetected(float rms, float snr) {
+  if (!connected_) return;
+  JsonDocument doc;
+  doc["type"] = "wake_detected";
+  doc["room_id"] = ROOM_ID;
+  doc["ts"] = millis() / 1000.0;
+  doc["payload"]["rms"] = rms;
+  doc["payload"]["snr"] = snr;
   String out;
   serializeJson(doc, out);
   sendJson(out);
@@ -126,6 +155,7 @@ void Link::onEvent(WStype_t type, uint8_t* payload, size_t length) {
       JsonDocument doc;
       doc["type"] = "hello";
       doc["who"] = "desk-robot";
+      doc["room_id"] = ROOM_ID;
       doc["fw"] = FW_VERSION;
       doc["token"] = token_;  // the brain drops connections without it
       doc["boot"] = resetReason();
@@ -143,6 +173,26 @@ void Link::onEvent(WStype_t type, uint8_t* payload, size_t length) {
       String out;
       serializeJson(doc, out);
       sendJson(out);
+
+      // Phase 1 hub envelope registration (capabilities & room_id).
+      JsonDocument reg;
+      reg["type"] = "register";
+      reg["room_id"] = ROOM_ID;
+      reg["ts"] = millis() / 1000.0;
+      JsonObject p = reg["payload"].to<JsonObject>();
+      p["token"] = token_;
+      p["device_type"] = "desk_robot";
+      p["fw"] = FW_VERSION;
+      JsonArray caps = p["capabilities"].to<JsonArray>();
+      caps.add("oled");
+      caps.add("servos");
+      caps.add("camera");
+      caps.add("speaker");
+      caps.add("mic");
+      String regOut;
+      serializeJson(reg, regOut);
+      sendJson(regOut);
+
       if (onState_) onState_(true);
       break;
     }
@@ -178,7 +228,27 @@ void Link::handleMessage(const char* json) {
   }
   const char* type = doc["type"] | "";
   String cmd;
-  if (!strcmp(type, "emotion")) {
+  if (!strcmp(type, "abort_audio")) {
+    cmd = "abort_audio";
+  } else if (!strcmp(type, "reflex")) {
+    if (onReflex_) onReflex_(json);
+    return;
+  } else if (!strcmp(type, "choreography")) {
+    if (onChoreography_) onChoreography_(json);
+    return;
+  } else if (!strcmp(type, "wake_grant")) {
+    Serial.printf("hub: wake_grant (room %s)\n", ROOM_ID);
+    if (onCommand_) {
+      onCommand_("sleep off");
+      onCommand_("emo surprised");
+    }
+    return;
+  } else if (!strcmp(type, "wake_cancel")) {
+    Serial.printf("hub: wake_cancel (room %s)\n", ROOM_ID);
+    return;
+  } else if (!strcmp(type, "state_sync")) {
+    return;  // consumed by web clients; ESP32 ignores quietly
+  } else if (!strcmp(type, "emotion")) {
     cmd = String("emo ") + (doc["name"] | "neutral");
   } else if (!strcmp(type, "pan") || !strcmp(type, "tilt")) {
     cmd = String(type) + " " + String(doc["deg"] | 0.0f, 1);

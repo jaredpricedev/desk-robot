@@ -9,6 +9,13 @@
 #include <Wire.h>
 #include <mbedtls/base64.h>
 
+#if __has_include("secrets.h")
+#include "secrets.h"
+#define HAVE_BRAIN 1
+#else
+#define HAVE_BRAIN 0
+#endif
+
 #include "camera.h"
 #include "config.h"
 #include "face.h"
@@ -17,13 +24,6 @@
 #include "mic.h"
 #include "servo_neck.h"
 #include "speaker.h"
-
-#if __has_include("secrets.h")
-#include "secrets.h"
-#define HAVE_BRAIN 1
-#else
-#define HAVE_BRAIN 0
-#endif
 
 // The 128x64 OLED over hardware I2C (SDA=D4/GPIO5, SCL=D5/GPIO6): the V2 head's 2.42" SSD1309, or V1's 1.3"
 // SH1106 (OLED_SSD1309_242 in config.h). OLED_FLIP picks R2 = rotated 180 degrees for an upside-down mount.
@@ -101,6 +101,8 @@ TaskHandle_t screenTaskHandle = nullptr, neckTaskHandle = nullptr;
 void handleCommand(String line);
 
 uint32_t nextStateMs = 0;
+uint32_t lastActivityMs = 0;       // last hub/console interaction (for idle inner-life doze-off)
+uint32_t nextInnerLifeMs = 0;      // next subtle glance / blink check while awake and idle
 bool demoMode = false; // `demo on`: cycles emotions on its own (to show the faces off without the brain)
 bool brainConnected = false;
 bool glanceWanted = true;  // the brain's `glance on|off` (off while it holds a pose or tracks a face)
@@ -145,7 +147,9 @@ void printHelp() {
   Serial.println(F("  face         face pack in use | face still <emotion> | face live | face pack <json>"));
   Serial.println(F("  pan <deg>    turn head, -95 (left)..95 (right), 0 = center"));
   Serial.println(F("  tilt <deg>   nod head, -85 (down)..85 (up), 0 = level"));
+  Serial.println(F("  ease pan|tilt <deg> [ms]  ease-in/ease-out head move over ms (default 400)"));
   Serial.println(F("  center       head to center on both axes"));
+  Serial.println(F("  abort_audio  immediately flush speaker buffer and stop playback"));
   Serial.println(F("  assembly on|off  hold both servos at centre for fitting gears/horns (or BOOT within 5 s of power-up)"));
   Serial.println(F("  motion pan|tilt <speed> <accel>  tune head motion live (deg/s, deg/s^2; the brain sends it too)"));
   Serial.println(F("  raw pan|tilt <deg>  calibration move to any head angle the servo can reach, ignoring the limits (watch it!)"));
@@ -181,6 +185,10 @@ static void runCommand(String line) {
   String arg = (space < 0) ? String() : line.substring(space + 1);
   cmd.toLowerCase();
   arg.trim();
+
+  if (cmd != "temp" && cmd != "loop" && cmd != "help") {
+    lastActivityMs = millis();
+  }
 
   if (cmd == "help") {
     printHelp();
@@ -219,7 +227,7 @@ static void runCommand(String line) {
     } else {
       Serial.printf("face: pack \"%s\", emotion %s\n", face.packName(), emotionName(face.emotion()));
     }
-  } else if (assemblyMode && (cmd == "pan" || cmd == "tilt")) {
+  } else if (assemblyMode && (cmd == "pan" || cmd == "tilt" || cmd == "ease")) {
     Serial.println(F("assembly mode: head held at centre (`assembly off` to leave)"));
   } else if (cmd == "assembly") {
     setAssemblyMode(arg == "on");
@@ -229,6 +237,26 @@ static void runCommand(String line) {
   } else if (cmd == "tilt") {
     tiltNeck.setTarget(arg.toFloat());
     Serial.printf("tilt -> %.0f deg\n", tiltNeck.target());
+  } else if (cmd == "ease") {
+    // ease pan|tilt <deg> [ms]
+    int sp1 = arg.indexOf(' ');
+    String axis = sp1 < 0 ? arg : arg.substring(0, sp1);
+    if (sp1 < 0 || (axis != "pan" && axis != "tilt")) {
+      Serial.println(F("usage: ease pan|tilt <deg> [ms]"));
+      return;
+    }
+    String rest = arg.substring(sp1 + 1);
+    rest.trim();
+    int sp2 = rest.indexOf(' ');
+    float deg = (sp2 < 0 ? rest : rest.substring(0, sp2)).toFloat();
+    uint32_t ms = sp2 < 0 ? SERVO_DEFAULT_EASE_MS : static_cast<uint32_t>(max(40L, rest.substring(sp2 + 1).toInt()));
+    if (axis == "pan") {
+      panNeck.setTargetEased(deg, ms);
+      Serial.printf("ease pan -> %.0f deg (%lu ms)\n", panNeck.target(), static_cast<unsigned long>(ms));
+    } else {
+      tiltNeck.setTargetEased(deg, ms);
+      Serial.printf("ease tilt -> %.0f deg (%lu ms)\n", tiltNeck.target(), static_cast<unsigned long>(ms));
+    }
   } else if (cmd == "raw") {
     // raw pan|tilt <deg>: calibration, ignores the limits. Watch the mechanism!
     int sp = arg.indexOf(' ');
@@ -323,6 +351,19 @@ static void runCommand(String line) {
     faceGapSpeechMs = 0;
   } else if (cmd == "speak_end") {
     speaker.endSpeech();
+  } else if (cmd == "abort_audio") {
+    speaker.abort();
+    speakDonePending = false;
+    brainMouthLevel = -1.0f;
+    Serial.println(F("audio: aborted"));
+  } else if (cmd == "barge_in") {
+    speaker.abort();
+    speakDonePending = false;
+    brainMouthLevel = -1.0f;
+#if HAVE_BRAIN
+    brainLink.sendBargeIn("serial");
+#endif
+    Serial.println(F("barge_in: local audio aborted"));
   } else if (cmd == "mouth") {
     brainMouthLevel = arg.toFloat();   // no print: it comes 25 times a second
     brainMouthMs = millis();
@@ -435,7 +476,8 @@ void handleCommand(String line) {
   int sp = head.indexOf(' ');
   if (sp >= 0) head = head.substring(0, sp);
   head.toLowerCase();
-  if (head == "miclevel" || head == "snap" || head == "loop" || head == "temp" || head == "help") {
+  if (head == "miclevel" || head == "snap" || head == "loop" || head == "temp" || head == "help" ||
+      head == "abort_audio" || head == "barge_in") {
     runCommand(line);
     return;
   }
@@ -613,6 +655,58 @@ static void roamUpdate(uint32_t now) {
   }
 }
 
+// ── Idle "inner life" loop (Phase 1) ───────────────────────────────────────────────────────────────────────────
+// While awake on the face screen and inactive (not speaking, not drawing, not in assembly/demo mode), adds subtle
+// organic life: occasional blinks, gentle eased head glances (when glances are allowed), and a graceful doze-off
+// back to the clock/home screen if no hub or serial commands arrive for IDLE_DOZE_MS.
+static void innerLifeUpdate(uint32_t now) {
+  if (speaker.speaking()) {
+    lastActivityMs = now;
+    return;
+  }
+  if (assemblyMode || demoMode || screen != Screen::Face || face.asleep() || drawingShown()) {
+    return;
+  }
+  if (lastActivityMs == 0) lastActivityMs = now;
+  if (nextInnerLifeMs == 0) nextInnerLifeMs = now + random(IDLE_GLANCE_MIN_MS, IDLE_GLANCE_MAX_MS);
+
+  if (IDLE_DOZE_MS > 0 && static_cast<uint32_t>(now - lastActivityMs) >= IDLE_DOZE_MS) {
+    Hold screenHeld(screenLock);
+    Hold neckHeld(neckLock);
+    face.setEmotion(Emotion::Sleepy);
+    face.setAsleep(true);
+    panNeck.setTargetEased(0.0f, 600);
+    tiltNeck.setTargetEased(0.0f, 600);
+    screen = Screen::Sleeping;
+    sleepFaceUntil = now + SLEEP_FACE_MS;
+    applyGlances();
+    lastActivityMs = now;
+    Serial.println(F("inner_life: dozing off after inactivity"));
+    return;
+  }
+
+  if (static_cast<int32_t>(now - nextInnerLifeMs) < 0) return;
+  nextInnerLifeMs = now + random(IDLE_GLANCE_MIN_MS, IDLE_GLANCE_MAX_MS);
+
+  Hold screenHeld(screenLock);
+  if (random(100) < 40) {
+    face.blink();
+  }
+  if (glanceWanted) {
+    Hold neckHeld(neckLock);
+    if (!panNeck.moving() && !tiltNeck.moving()) {
+      float pan0 = panNeck.current();
+      float tilt0 = tiltNeck.current();
+      float panGoal = (random(100) < 45) ? 0.0f : frandIn(-12.0f, 12.0f);
+      float tiltGoal = (random(100) < 50) ? 0.0f : frandIn(TILT_RELAX_MIN_DEG * 0.5f, 2.0f);
+      uint32_t dur = static_cast<uint32_t>(random(550, 900));
+      face.lookToward(-(panGoal - pan0) / 30.0f, -(tiltGoal - tilt0) / 20.0f, dur + 400);
+      panNeck.setTargetEased(panGoal, dur);
+      tiltNeck.setTargetEased(tiltGoal, dur);
+    }
+  }
+}
+
 // Servo signal lines held low from the first moment, before anything else runs. Until a servo is started its line
 // would otherwise float (nothing drives it) for about a second: the camera starts first, then pan, then tilt. A
 // powered servo reads the noise on a floating line, and the pan's pulses on the wire beside it, as commands and
@@ -681,8 +775,11 @@ void setup() {
   nextDemoEmotionMs = millis() + 8000;
 
   Serial.println(F("\ndesk-robot v" FW_VERSION " — hello!"));
+  Serial.printf("room: %s\n", ROOM_ID);
   Serial.printf("boot: %s\n", resetReason());
   printHelp();
+  lastActivityMs = millis();
+  nextInnerLifeMs = lastActivityMs + random(IDLE_GLANCE_MIN_MS, IDLE_GLANCE_MAX_MS);
 
 #if HAVE_BRAIN
   brainLink.onAudio([](const uint8_t* pcm, size_t len) { speaker.feed(pcm, len); });
@@ -728,6 +825,45 @@ void setup() {
     if (!drawingShown()) Serial.printf("drawing: on (%lu s)\n", static_cast<unsigned long>(min(ms, DRAWING_MAX_MS) / 1000));
     memcpy(drawingBits, bits, sizeof(bits));
     drawingUntil = (millis() + min(ms, DRAWING_MAX_MS)) | 1;   // never 0 (= none)
+  });
+  brainLink.onReflex([](const char* json) {
+    // {"type":"reflex","room_id":"...","ts":...,"payload":{"emo":"thinking","tilt":10,"sfx":"chirp_01"}}
+    Hold screenHeld(screenLock);
+    Hold neckHeld(neckLock);
+    JsonDocument doc;
+    if (deserializeJson(doc, json)) return;
+    JsonObjectConst p = doc["payload"].is<JsonObjectConst>() ? doc["payload"].as<JsonObjectConst>() : doc.as<JsonObjectConst>();
+    lastActivityMs = millis();
+    if (screen != Screen::Face) {
+      face.setAsleep(false);
+      screen = Screen::Face;
+      home.restoreDisplay();
+    }
+    Emotion e;
+    const char* emo = p["emo"] | "thinking";
+    if (emotionFromName(emo, e)) face.setEmotion(e);
+    if (!assemblyMode && !p["tilt"].isNull()) {
+      tiltNeck.setTargetEased(p["tilt"].as<float>(), 260);
+    }
+  });
+  brainLink.onChoreography([](const char* json) {
+    // {"type":"choreography","room_id":"...","ts":...,"payload":{"emo":"skeptical","pan":-15,"tilt":5,"duration_ms":400}}
+    Hold screenHeld(screenLock);
+    Hold neckHeld(neckLock);
+    JsonDocument doc;
+    if (deserializeJson(doc, json)) return;
+    JsonObjectConst p = doc["payload"].is<JsonObjectConst>() ? doc["payload"].as<JsonObjectConst>() : doc.as<JsonObjectConst>();
+    lastActivityMs = millis();
+    const char* emo = p["emo"] | "";
+    if (emo[0]) {
+      Emotion e;
+      if (emotionFromName(emo, e)) face.setEmotion(e);
+    }
+    uint32_t dur = p["duration_ms"] | SERVO_DEFAULT_EASE_MS;
+    if (!assemblyMode) {
+      if (!p["pan"].isNull()) panNeck.setTargetEased(p["pan"].as<float>(), dur);
+      if (!p["tilt"].isNull()) tiltNeck.setTargetEased(p["tilt"].as<float>(), dur);
+    }
   });
 #ifndef ROBOT_TOKEN
 #define ROBOT_TOKEN ""
@@ -882,8 +1018,9 @@ void loop() {
     }
     wasDown = down;
   }
-  // The screen and the servos: screenTask() and neckTask(). Roaming decides where the head goes next.
+  // The screen and the servos: screenTask() and neckTask(). Roaming and inner life decide idle motion.
   roamUpdate(now);
+  innerLifeUpdate(now);
 
   // Rest 1 ms each pass. Without it loop() spun ~150,000 times a second with nothing to do, keeping a core flat out
   // (heat); with it the core sleeps between passes. Nothing here needs it sooner: the voice arrives 10 times a

@@ -33,17 +33,22 @@ Console commands:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import math
 import os
 import queue
+import re
 import secrets
 import sys
 import threading
 import time
 
 import websockets
+
+from hub import HubRegistry, WakeArbitrator, extract_token, make_envelope, parse_message
+from voice import BargeInController, ReflexConfig, ReflexDispatcher, VoiceBackend, create_voice_backend
 
 from . import computer, config, decisions, drawing, faces, mouth, personality, pictionary, settings
 from . import focus as focus_mode
@@ -57,9 +62,17 @@ from .perception import Perception
 from .tracker import Tracker
 
 robot_socket: websockets.ServerConnection | None = None
-robot_peer: str | None = None      # the connected robot's address, and when it last sent anything (it sends a
+robot_peer: str | None = None      # the active robot's address, and when it last sent anything (it sends a
 robot_heard_at = 0.0               # heartbeat every 5 s, and mic audio and camera frames far more often)
 robot_fw = ""                      # its firmware version, from its hello
+hub_registry = HubRegistry(default_room=config.DEFAULT_ROOM_ID)
+wake_arbitrator = WakeArbitrator(hub_registry, window_ms=config.WAKE_ARBITRATION_MS)
+reflex_dispatcher = ReflexDispatcher(
+    hub_registry,
+    ReflexConfig(emo=config.REFLEX_EMO, tilt=config.REFLEX_TILT, sfx=config.REFLEX_SFX),
+)
+barge_in_controller = BargeInController(hub_registry)
+voice_backend: VoiceBackend | None = None
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
 MAX_GREETING = 8
 MIN_TOKEN_LEN = 16
@@ -188,91 +201,180 @@ def robot_health(hello: dict) -> str:
     return "; " + "; ".join(parts)
 
 
+def _sync_active_robot() -> None:
+    """Keep legacy V2 globals (`robot_socket`, `robot_peer`, `robot_fw`) synced to the active desk_robot."""
+    global robot_socket, robot_peer, robot_fw, robot_heard_at
+    active = hub_registry.active_robot()
+    if active is None:
+        robot_socket = None
+        robot_peer = None
+        robot_fw = ""
+    else:
+        robot_socket = active.websocket
+        robot_peer = active.peer
+        robot_fw = active.fw
+        robot_heard_at = active.last_seen
+
+
+async def _init_desk_robot(client) -> None:
+    """Send V2 startup state to a newly connected ESP32 desk_robot."""
+    on_mic = ears.source == "robot" if ears is not None else config.MIC_SOURCE in ("auto", "robot")
+    await client.send_json({"type": "mic", "on": on_mic})
+    await client.send_json({"type": "stream", "on": True, "fps": config.CAMERA_FPS, "size": config.CAMERA_STREAM_SIZE})
+    # No idle head glances: they fight deliberate looks. The eyes still move.
+    await client.send_json({"type": "glance", "on": False})
+    await client.send_json(settings.robot_payload(current_settings))
+    _, pack = faces.load_or_default(current_settings["face"]["pack"])
+    await client.send_json(faces.robot_message(pack))
+    await client.send_json({"type": "volume", "level": speaker_volume})
+    await client.send_json({"type": "asleep", "on": time.time() >= awake_until})
+
+
 async def handle_robot(websocket: websockets.ServerConnection) -> None:
     global robot_socket, roam_moving_until, robot_peer, robot_heard_at, robot_fw, _greeting
     peer = websocket.remote_address[0] if websocket.remote_address else "?"
     # Anyone on the WiFi can reach this port, so the first message must be a
-    # hello carrying the shared token from server/.env. Anything else is
-    # dropped without a reply.
+    # `hello` (V2 firmware) or `register` (Phase 1 envelope) carrying the shared
+    # ROBOT_TOKEN from server/.env. Anything else is dropped without a reply.
     if _greeting >= MAX_GREETING:      # a flood of connections that never say hello
         await websocket.close(1013)
         return
     _greeting += 1
     try:
         first = await asyncio.wait_for(websocket.recv(), timeout=2)
-        # the robot's hello is ~100 bytes: anything big isn't one
-        hello = json.loads(first) if isinstance(first, str) and len(first) <= 4096 else {}
-    except (asyncio.TimeoutError, json.JSONDecodeError, websockets.ConnectionClosed):
-        hello = {}
+        parsed = parse_message(first) if isinstance(first, str) and len(first) <= 4096 else None
+    except (asyncio.TimeoutError, websockets.ConnectionClosed):
+        parsed = None
     finally:
         _greeting -= 1
         first = None
-    if not isinstance(hello, dict):
-        hello = {}  # "[1]", "42", "null" are valid JSON but not a hello
+
     expected = os.environ.get("ROBOT_TOKEN", "")
     if len(expected) < MIN_TOKEN_LEN or expected == "change-me":   # the example's placeholder: everyone knows it
-        print(f"(refusing robot: set ROBOT_TOKEN in server/.env and firmware/include/secrets.h to the same random "
+        print(f"(refusing client: set ROBOT_TOKEN in server/.env and firmware/include/secrets.h to the same random "
               f"string of at least {MIN_TOKEN_LEN} characters, e.g. from "
               f"`python3 -c \"import secrets; print(secrets.token_hex(16))\"`)")
         await websocket.close(1008)
         return
-    offered = str(hello.get("token", "")).encode()  # bytes: compare_digest rejects non-ASCII str
-    if hello.get("type") != "hello" or not secrets.compare_digest(offered, expected.encode()):
+
+    if parsed is None:
+        print(f"(refused a connection from {peer}: bad or missing handshake)")
+        async with _bad_token:
+            await asyncio.sleep(1)
+        await websocket.close(1008)
+        return
+
+    msg_type, room_id, payload, raw = parsed
+    offered = extract_token(raw, payload).encode()  # bytes: compare_digest rejects non-ASCII str
+    if msg_type not in ("hello", "register") or not secrets.compare_digest(offered, expected.encode()):
         print(f"(refused a connection from {peer}: bad or missing token)")
         async with _bad_token:   # a wrong token costs a second, one at a time: no rapid guessing in parallel
             await asyncio.sleep(1)
         await websocket.close(1008)
         return
-    if robot_socket is not None:
-        # The robot back after a reboot or a replug, before its old connection is noticed as dead (that takes up to
-        # ~40 s of missed pings). Refusing it left the robot retrying until then, so it takes over: if it comes from
-        # the same address, or the old link has gone quiet (a live robot sends something every few seconds).
-        # Anything else is a second robot (or someone else with the token) and is refused, as before.
-        if peer != robot_peer and time.time() - robot_heard_at < 8:
-            print(f"(refused a second robot from {peer}: one is already connected)")
-            await websocket.close(1013)
-            return
-        old = robot_socket
-        print(f"(robot reconnected from {peer}: dropping its old connection)")
-        robot_socket = None
-        asyncio.create_task(old.close(1012))
-    robot_socket = websocket
-    robot_peer, robot_heard_at = peer, time.time()
-    robot_fw = str(hello.get("fw", ""))
-    print(f"robot connected! (fw {hello.get('fw', '?')}, {peer}{robot_health(hello)})")
-    pick_mic_source()
-    await update_robot_mic()
-    await send_to_robot({"type": "stream", "on": True, "fps": config.CAMERA_FPS, "size": config.CAMERA_STREAM_SIZE})
-    # No idle head glances: they fight deliberate looks. The eyes still move.
-    await send_to_robot({"type": "glance", "on": False})
-    # Its clock / weather / screen settings (it keeps a copy in flash), its volume, and whether he's awake: it
-    # starts on the clock screen and stays there unless he is.
-    await send_to_robot(settings.robot_payload(current_settings))
-    await send_face_pack()
-    await send_to_robot({"type": "volume", "level": speaker_volume})
-    await send_to_robot({"type": "asleep", "on": time.time() >= awake_until})
+
+    is_legacy = msg_type == "hello"
+    device_type = "desk_robot" if is_legacy else str(payload.get("device_type") or "desk_robot")
+    capabilities = None if is_legacy else payload.get("capabilities")
+    fw = str(payload.get("fw", raw.get("fw", "")))
+    client, replaced = hub_registry.register(
+        websocket=websocket,
+        room_id=room_id or config.DEFAULT_ROOM_ID,
+        device_type=device_type,
+        capabilities=capabilities if isinstance(capabilities, list) else None,
+        peer=peer,
+        fw=fw,
+        legacy=is_legacy,
+        client_id=payload.get("client_id") if isinstance(payload.get("client_id"), str) else None,
+    )
+    for old in replaced:
+        print(f"(client {old.client_id} reconnected from {peer}: dropping its old connection)")
+        asyncio.create_task(old.websocket.close(1012))
+
+    _sync_active_robot()
+    if client.device_type == "desk_robot":
+        health = robot_health(raw) if is_legacy else ""
+        print(f"robot connected! (room={client.room_id}, fw {fw or '?'}, {peer}{health})")
+        pick_mic_source()
+        await _init_desk_robot(client)
+    else:
+        print(f"client connected! ({client.device_type} in room={client.room_id}, {peer}, caps={list(client.capabilities)})")
+    await hub_registry.broadcast_state_sync()
+
     try:
         async for message in websocket:
+            hub_registry.touch(websocket)
             if robot_socket is websocket:
                 robot_heard_at = time.time()
             if isinstance(message, bytes):
                 kind = message[:1]
+                active_room = hub_registry.active_room
                 if kind == b"\x01" and ears is not None and len(message) % 2 == 1:
-                    ears.push_audio(message[1:])  # 1 type byte + whole 16-bit samples
+                    if active_room is None or client.room_id == active_room:
+                        ears.push_audio(message[1:])  # 1 type byte + whole 16-bit samples
                 elif kind == b"\x02":
-                    eyes.push_frame(message[1:])
+                    if robot_socket is websocket or client.room_id == active_room:
+                        eyes.push_frame(message[1:])
                 elif kind == b"\x03":
                     on_snapshot(message[1:])
                 continue
-            try:
-                event = json.loads(message)
-            except json.JSONDecodeError:
+
+            ev = parse_message(message)
+            if ev is None:
                 continue
-            if not isinstance(event, dict):
+            ev_type, ev_room, ev_payload, event = ev
+            msg_room = ev_room or client.room_id
+
+            if ev_type == "register":
+                new_type = str(ev_payload.get("device_type") or client.device_type)
+                new_caps = ev_payload.get("capabilities")
+                hub_registry.register(
+                    websocket=websocket,
+                    room_id=msg_room,
+                    device_type=new_type,
+                    capabilities=new_caps if isinstance(new_caps, list) else list(client.capabilities),
+                    peer=peer,
+                    fw=str(ev_payload.get("fw", client.fw)),
+                    legacy=False,
+                )
+                _sync_active_robot()
+                await hub_registry.broadcast_state_sync()
                 continue
-            if event.get("type") == "state":
+
+            if ev_type == "wake_detected":
+                rms = float(ev_payload.get("rms", 0.0) or 0.0)
+                snr = float(ev_payload.get("snr", 0.0) or 0.0)
+                wake_arbitrator.submit(client, rms=rms, snr=snr)
+                continue
+
+            if ev_type == "audio_chunk":
+                b64 = ev_payload.get("pcm_b64") or ev_payload.get("data")
+                if isinstance(b64, str) and ears is not None:
+                    if hub_registry.active_room is None or msg_room == hub_registry.active_room:
+                        try:
+                            pcm = base64.b64decode(b64)
+                            if len(pcm) % 2 == 0:
+                                ears.push_audio(pcm)
+                        except Exception:
+                            pass
+                continue
+
+            if ev_type == "vad_end":
+                await reflex_dispatcher.dispatch_vad_end(msg_room)
+                if client.device_type == "desk_robot":
+                    asyncio.ensure_future(request_snapshot(force=True))
+                continue
+
+            if ev_type == "barge_in":
+                await barge_in_controller.handle_barge_in(
+                    msg_room,
+                    reason=str(ev_payload.get("reason") or "barge_in"),
+                )
+                continue
+
+            if ev_type == "state":
                 continue  # heartbeat every 5 s; not worth the console space
-            if event.get("type") == "speak_done":
+            if ev_type == "speak_done":
                 robot_speak_done.set()
                 dry, rssi, nxt = (event.get(k) for k in ("dry_ms", "rssi", "next_ms"))
                 if isinstance(dry, int) and dry > 0:   # firmware 0.4.1+ says how it went
@@ -280,12 +382,12 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                     print(f"  (robot: the voice ran dry for {dry} ms; WiFi {num(rssi)} dBm; next reply "
                           f"buffers {num(nxt)} ms first)")
                 continue
-            if event.get("type") == "head_moving":
+            if ev_type == "head_moving":
                 # roaming: the robot moves its head itself. Hold the wave watch off while it turns, and a moment
                 # after (a stop message lost with the link can't leave it off for longer than 10 s)
                 roam_moving_until = time.time() + (10.0 if event.get("on") else 0.5)
                 continue
-            if event.get("type") == "temp":
+            if ev_type == "temp":
                 try:
                     c = float(event.get("c"))
                     if math.isfinite(c):     # NaN would make /status invalid JSON
@@ -293,17 +395,20 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                 except (TypeError, ValueError):
                     pass  # not a number; leave the last reading
                 continue
-            print(f"robot: {event}")
+            print(f"{client.device_type}[{msg_room}]: {event}")
     except websockets.ConnectionClosed:
         pass
     finally:
-        # Only clear the slot if it's still ours: when the robot reboots, the
-        # new connection can arrive before the old one is noticed as dead.
-        if robot_socket is websocket:
-            robot_socket = None
-            quiet = time.time() - robot_heard_at
-            print("robot disconnected" + (f" (nothing from it for {quiet:.0f} s first)" if quiet >= 3 else ""))
+        removed = hub_registry.unregister(websocket)
+        was_active_robot = robot_socket is websocket
+        _sync_active_robot()
+        if removed is not None:
+            quiet = time.time() - removed.last_seen
+            print(f"{removed.device_type}[{removed.room_id}] disconnected"
+                  + (f" (nothing from it for {quiet:.0f} s first)" if quiet >= 3 else ""))
+        if was_active_robot:
             pick_mic_source()
+        await hub_registry.broadcast_state_sync()
 
 
 async def handle_console_line(line: str) -> bool:
@@ -318,7 +423,8 @@ async def handle_console_line(line: str) -> bool:
     if cmd == "quit":
         return False
     if cmd == "status":
-        print("robot connected" if robot_socket else "no robot connected")
+        snap = hub_registry.status_snapshot()
+        print(f"robot {'connected' if robot_socket else 'disconnected'} | active_room={snap['active_room']} | clients={snap['client_count']} | rooms={list(snap['rooms'].keys())}")
     elif cmd == "emo":
         if arg in config.EMOTIONS:
             await send_to_robot({"type": "emotion", "name": arg})
@@ -1029,8 +1135,40 @@ class SpokenReply:
 
     def think_and_speak(self, question: str, jpeg: bytes | None, camera_wanted: bool = False, notes: str = "",
                         passive: bool = False) -> None:
+        if voice_backend is not None and voice_backend.name == "realtime" and getattr(voice_backend, "configured", False):
+            threading.Thread(target=self._realtime_stream, args=(question, jpeg, camera_wanted, notes, passive), daemon=True).start()
+            return
         threading.Thread(target=self._think, args=(question, jpeg, camera_wanted, notes, passive), daemon=True).start()
         threading.Thread(target=self._voice, daemon=True).start()
+
+    def _realtime_stream(self, question: str, jpeg: bytes | None, camera_wanted: bool, notes: str, passive: bool) -> None:
+        assert voice_backend is not None
+        try:
+            for item in voice_backend.stream_reply(
+                question,
+                jpeg=jpeg,
+                on_emotion=self._on_emotion,
+                on_sentence=lambda s: self.spoken.append(mouth.without_cues(s)),
+                cancelled=self.cancel,
+                camera_wanted=camera_wanted,
+                notes=notes,
+                passive=passive,
+            ):
+                if self.cancel.is_set():
+                    break
+                if item.is_break:
+                    self.track.end()
+                    self.audio.put(self.BREAK)
+                elif item.pcm:
+                    if not self.pcm:
+                        self.tl.mark("first audio")
+                    self.pcm.append(item.pcm)
+                    self.track.voiced(item.pcm)
+                    self.audio.put(item.pcm)
+        except Exception as e:
+            print(f"(realtime voice error: {e})")
+        finally:
+            self.audio.put(None)
 
     def speak_fixed(self, text: str) -> None:
         """A canned line: no brain involved."""
@@ -1093,30 +1231,32 @@ class SpokenReply:
     async def play(self, interruptible: bool = True) -> bool:
         """Send the audio to the speaker as it arrives. Until the first audio
         is ready the human can cancel the whole reply by talking again;
-        returns False in that case. Once Rocky is speaking the mic is muted
-        (his voice would trigger it) and he finishes what he's saying."""
+        returns False in that case. During playback, an incoming `barge_in`
+        event invokes `abort_playback()` to stop audio immediately."""
         get = asyncio.ensure_future(self._next())
         while not get.done():
-            if interruptible and (speech_started.is_set() or (ears is not None and ears.talking)):
+            if self.cancel.is_set() or (interruptible and (speech_started.is_set() or (ears is not None and ears.talking))):
                 self._abort()
                 await get
                 return False
             await asyncio.wait({get}, timeout=0.05)
         first = get.result()
-        if first is None:
-            return True  # nothing to say
+        if first is None or self.cancel.is_set():
+            return not self.cancel.is_set()  # nothing to say (or aborted)
         global speech_now
         if ears is not None:
             ears.muted.set()
         speech_now = self.track
         if body is not None:
             body.speaking(current_emotion)   # the reply's emotion is on his face by now
+        playback_token = barge_in_controller.register_playback(self.abort_playback, room_id=hub_registry.active_room)
         try:
             if robot_socket is not None and speaker_out == "robot":
                 await self._play_robot(first)
             else:
                 await self._play_mac(first)
         finally:
+            barge_in_controller.clear_playback(playback_token)
             if self.text:
                 eyes.last_said = self.text   # before the live track goes, so the page never flicks back
                 computer.controller.said(self.text)   # a shortcut's "Run X?" only counts if X was said
@@ -1126,16 +1266,22 @@ class SpokenReply:
             if ears is not None:
                 ears.muted.clear()
         self.tl.mark("done")
-        return True
+        return not self.cancel.is_set()
 
     def _abort(self) -> None:
         self.cancel.set()
-        brain.abandon()
+        if brain is not None:
+            brain.abandon()
         self.sentences.put(None)  # wake the voice thread so it can exit
         self.audio.put(None)
 
+    def abort_playback(self) -> None:
+        """Stop active playback immediately on barge-in (flushes queues & unblocks waits)."""
+        self._abort()
+        robot_speak_done.set()
+
     async def _play_robot(self, first: bytes) -> None:
-        """Stream PCM to the robot (docs/protocol.md) and wait until it has played."""
+        """Stream PCM to the robot (docs/protocol.md) and wait until it has played or is aborted."""
         robot_speak_done.clear()
         # bytes 0 = length unknown: the robot starts after 200 ms of buffer.
         await send_to_robot({"type": "speak_begin", "bytes": 0})
@@ -1145,12 +1291,15 @@ class SpokenReply:
         total = 0
         started = time.monotonic()
         chunk: bytes | None = first
-        while chunk is not None:
+        while chunk is not None and not self.cancel.is_set():
             buf += chunk
             while len(buf) >= FRAME_BYTES:
+                if self.cancel.is_set():
+                    return
                 ahead = total / SpeechTrack.RATE - (time.monotonic() - started)
                 if ahead > ROBOT_AUDIO_AHEAD_S:
-                    await asyncio.sleep(ahead - ROBOT_AUDIO_AHEAD_S)
+                    await asyncio.sleep(min(0.05, ahead - ROBOT_AUDIO_AHEAD_S))
+                    continue
                 if robot_socket is None:
                     return
                 await robot_socket.send(b"\x01" + bytes(buf[:FRAME_BYTES]))
@@ -1158,6 +1307,8 @@ class SpokenReply:
                 total += FRAME_BYTES
                 self.track.gave(total)
             chunk = await self._next()
+        if self.cancel.is_set():
+            return
         if buf and robot_socket is not None:
             await robot_socket.send(b"\x01" + bytes(buf))
             total += len(buf)
@@ -1175,7 +1326,7 @@ class SpokenReply:
         played = 0
         chunk: bytes | None = first
         try:
-            while chunk is not None:
+            while chunk is not None and not self.cancel.is_set():
                 if chunk == self.BREAK:
                     if buf:
                         await self._play_mac_line(bytes(buf), played)
@@ -1184,7 +1335,7 @@ class SpokenReply:
                 else:
                     buf += chunk
                 chunk = await self._next()
-            if buf:
+            if buf and not self.cancel.is_set():
                 await self._play_mac_line(bytes(buf), played)
         finally:
             await self._send_mouth(-1)   # done talking: mouth shut
@@ -1195,7 +1346,7 @@ class SpokenReply:
         self.track.play_from(at_byte, time.time() + self.MAC_PLAY_LAG, at_byte + len(pcm))
         moving = asyncio.ensure_future(self._mouth_along(pcm))
         try:
-            await self.loop.run_in_executor(None, mouth.play, pcm)
+            await self.loop.run_in_executor(None, mouth.play, pcm, self.cancel)
         finally:
             moving.cancel()
 
@@ -1271,8 +1422,9 @@ def speech_began() -> None:
 
 
 def turn_ended() -> None:
-    """You stopped talking (the ears' callback, on the event loop): take a sharp still now, while your words are
-    turned into text, so a question about seeing has it at once, and it shows what you held up while asking."""
+    """You stopped talking (the ears' callback, on the event loop): fire an immediate <100 ms
+    reflex frame AND take a sharp still now, while your words are turned into text."""
+    asyncio.ensure_future(reflex_dispatcher.dispatch_vad_end(hub_registry.active_room))
     asyncio.ensure_future(request_snapshot(force=True))
 
 
@@ -1439,6 +1591,8 @@ def console_state() -> dict:
         "speech": speech_now.snapshot() if speech_now is not None else None,   # his words as he says them
         "computer": computer.controller.status(),
         "focus": focus.status(),
+        "active_room": hub_registry.active_room,
+        "hub": hub_registry.status_snapshot(),
     }
 
 
@@ -1850,7 +2004,7 @@ async def main() -> None:
           f"dashboard on :8766 adds settings and a Start button)")
     if not os.environ.get("ROBOT_TOKEN"):
         print("WARNING: ROBOT_TOKEN is not set in server/.env — the robot will be refused")
-    global tracker, brain, main_loop, perception, body, dancer
+    global tracker, brain, main_loop, perception, body, dancer, voice_backend
     apply_settings(settings.load())
     loop = asyncio.get_running_loop()
     main_loop = loop
@@ -1862,6 +2016,13 @@ async def main() -> None:
         # result, or the answer)
         unsayable=lambda sentence: game.playing and pictionary.names(game.secret, sentence),
         wordless=lambda: {"pictionary"} if game.playing else set())
+    voice_backend = create_voice_backend(
+        config.VOICE_BACKEND,
+        brain=brain,
+        tts_stream=mouth.stream,
+        leveler_factory=mouth.Leveler,
+    )
+    wake_arbitrator.on_result = lambda _res: _sync_active_robot()
     tracker = Tracker(eyes, lambda p, t, on: loop.call_soon_threadsafe(head_moves.put_nowait, (p, t, on)))
     body = Body(send_to_robot, tracker)
     dancer = Dancer(send_to_robot, tracker)
@@ -1889,10 +2050,9 @@ async def main() -> None:
     tracker.start()
     print("face tracking:", "on" if config.TRACKING else f"off — say \"{config.ROBOT_NAME}, track me\" or type `track on`")
     print("type `ask <question>` to talk to the brain right now\n")
-    # The robot's WebSocket library always sends "Origin: file://"; a browser always sends its page's origin.
-    # Accepting only that (or none) keeps web pages from connecting and posing as the robot.
-    async with websockets.serve(handle_robot, "0.0.0.0", config.PORT, max_size=1024 * 1024,  # snapshots ~40-300 KB
-                                origins=["file://", None]):
+    # Multi-client hub: authentication is strictly enforced via ROBOT_TOKEN on the first message
+    # (`hello` or `register`), allowing ESP32 robots, mock WS clients, and LAN web clients to connect.
+    async with websockets.serve(handle_robot, "0.0.0.0", config.PORT, max_size=1024 * 1024):  # snapshots ~40-300 KB
         voice_task = asyncio.create_task(voice_loop())
         doze_task = asyncio.create_task(doze_loop())
         head_task = asyncio.create_task(head_loop())
@@ -1902,6 +2062,7 @@ async def main() -> None:
         try:
             await console_loop()
         finally:
+            wake_arbitrator.cancel()
             voice_task.cancel()
             doze_task.cancel()
             head_task.cancel()

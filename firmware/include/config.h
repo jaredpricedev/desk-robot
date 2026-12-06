@@ -128,3 +128,13 @@ constexpr float SPEAKER_VOLUME = 0.7f;
 // ─── Behavior ────────────────────────────────────────────────────────────────
 constexpr uint32_t FRAME_INTERVAL_MS = 33; // ~30 FPS face animation
 constexpr uint32_t SERVO_UPDATE_MS = 20;   // 50 Hz, the servos' own pulse rate
+
+// ─── Whole-Home Companion (Phase 1) ──────────────────────────────────────────
+// Override ROOM_ID in include/secrets.h per physical robot (e.g. "office", "kitchen").
+#ifndef ROOM_ID
+#define ROOM_ID "office"
+#endif
+constexpr uint32_t SERVO_DEFAULT_EASE_MS = 400; // default ease-in/ease-out duration (ms)
+constexpr uint32_t IDLE_GLANCE_MIN_MS = 7000;   // inner-life subtle glance interval min (ms)
+constexpr uint32_t IDLE_GLANCE_MAX_MS = 16000;  // inner-life subtle glance interval max (ms)
+constexpr uint32_t IDLE_DOZE_MS = 90000;        // inactivity timeout before dozing off (0 = disabled)

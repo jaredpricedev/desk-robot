@@ -1,13 +1,42 @@
-# Robot ↔ brain WebSocket protocol (v0)
+# Robot ↔ Hub WebSocket protocol (v0 + Phase 1 multi-client envelope)
 
-The robot connects to `ws://<mac-ip>:8765`. The first message must be a
-`hello` carrying the shared `ROBOT_TOKEN` (server/.env, firmware secrets.h);
-the server drops anything else without replying, and allows one robot at a
-time. Plain `ws://` on the home LAN, no TLS. Text frames are JSON. Binary
-frames start with one type byte: `0x01` = mic audio, `0x02` = camera JPEG,
-`0x03` = a sharp still. The rest of the frame is the payload.
+Devices connect to `ws://<hub-ip>:8765`. The first message must carry the
+shared `ROBOT_TOKEN` (`server/.env`, `firmware/include/secrets.h`) via either:
+- Legacy V2 `hello` (`desk_robot` ESP32; now includes `room_id`), followed by a `register` envelope, or
+- Phase 1 `register` envelope (`desk_robot`, `magic_mirror`, `dashboard`).
 
-## Robot → server
+The hub drops unauthenticated connections without replying, and registers
+multiple simultaneous bodies keyed by `room_id` (tracking `active_room` for
+room-to-room handoff). Plain `ws://` on the home LAN, no TLS. Text frames are
+JSON. Binary frames start with one type byte: `0x01` = mic audio, `0x02` =
+camera JPEG, `0x03` = a sharp still. The rest of the frame is the payload.
+
+## Phase 1 Envelope Contract (Hub ↔ Bodies)
+
+All Phase 1 messages use the JSON envelope:
+`{"type": "...", "room_id": "...", "ts": 1700000000.0, "payload": {...}}`.
+
+### Client → Hub
+```json
+{"type": "register", "room_id": "office", "ts": 1700000000.0,
+ "payload": {"token": "...", "device_type": "desk_robot", "capabilities": ["oled", "servos", "camera", "speaker", "mic"]}}
+{"type": "wake_detected", "room_id": "office", "ts": 1700000000.0, "payload": {"rms": 0.42, "snr": 12.5}}
+{"type": "audio_chunk", "room_id": "office", "ts": 1700000000.0, "payload": {"pcm_b64": "..."}}
+{"type": "vad_end", "room_id": "office", "ts": 1700000000.0, "payload": {}}
+{"type": "barge_in", "room_id": "office", "ts": 1700000000.0, "payload": {"reason": "speech_detected"}}
+```
+
+### Hub → Client
+```json
+{"type": "wake_grant", "room_id": "office", "ts": 1700000000.0, "payload": {"client_id": "...", "active_room": "office", "rms": 0.42, "snr": 12.5}}
+{"type": "wake_cancel", "room_id": "kitchen", "ts": 1700000000.0, "payload": {"client_id": "...", "winner_room": "office", "reason": "arbitration_lost"}}
+{"type": "reflex", "room_id": "office", "ts": 1700000000.0, "payload": {"emo": "thinking", "tilt": 10, "sfx": "chirp_01"}}
+{"type": "choreography", "room_id": "office", "ts": 1700000000.0, "payload": {"emo": "skeptical", "pan": -15, "tilt": 5, "duration_ms": 400}}
+{"type": "abort_audio", "room_id": "office", "ts": 1700000000.0, "payload": {"reason": "barge_in"}}
+{"type": "state_sync", "room_id": "office", "ts": 1700000000.0, "payload": {"active_room": "office", "previous_room": null, "rooms": ["office"], "timers": [], "tasks": []}}
+```
+
+## Robot → server (V2 compatible)
 
 ```json
 {"type": "hello", "who": "desk-robot", "fw": "0.4.4", "token": "...",   // must be the first message; token = ROBOT_TOKEN

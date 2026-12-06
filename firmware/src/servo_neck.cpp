@@ -20,6 +20,10 @@ void ServoNeck::begin(uint8_t pin, float minDeg, float maxDeg,
   gearRatio_ = gearRatio > 0.0f ? gearRatio : 1.0f;
   currentDeg_ = 0;
   targetDeg_ = 0;
+  easing_ = false;
+  easeStartDeg_ = 0;
+  easeStartMs_ = 0;
+  easeDurationMs_ = 0;
   lastUpdateMs_ = millis();
   nextGlanceMs_ = millis() + 5000;
   // Claim the PWM output once. The library starts it straight away, before any angle is set (and claiming the
@@ -121,6 +125,7 @@ void ServoNeck::setRaw(float deg) {
   float reach = 90.0f * gearRatio_;   // the servo's whole travel, in head degrees
   deg = constrain(deg, -reach, reach);
   attachIfNeeded();
+  easing_ = false;
   currentDeg_ = targetDeg_ = deg;
   velocity_ = 0;
   settledSinceMs_ = 0;
@@ -135,7 +140,24 @@ void ServoNeck::hold() {
 }
 
 void ServoNeck::setTarget(float deg) {
+  easing_ = false;
   targetDeg_ = constrain(deg, minDeg_, maxDeg_);
+  settledSinceMs_ = 0;
+  attachIfNeeded();
+}
+
+void ServoNeck::setTargetEased(float deg, uint32_t durationMs) {
+  float clamped = constrain(deg, minDeg_, maxDeg_);
+  if (durationMs < 40 || fabsf(clamped - currentDeg_) < 0.1f) {
+    setTarget(clamped);
+    return;
+  }
+  easeStartDeg_ = currentDeg_;
+  targetDeg_ = clamped;
+  easeStartMs_ = millis();
+  easeDurationMs_ = durationMs;
+  easing_ = true;
+  velocity_ = 0;
   settledSinceMs_ = 0;
   attachIfNeeded();
 }
@@ -146,12 +168,32 @@ void ServoNeck::update(uint32_t nowMs) {
   if (dt <= 0 || dt > 0.5f) dt = 0.02f;
 
   if (idleGlances_ && nowMs >= nextGlanceMs_) {
-    // Small wander, biased back toward center.
+    // Small wander, biased back toward center, with organic ease-in/ease-out motion.
     int range = static_cast<int>(glanceRange_);
     float glance = static_cast<float>(random(-range, range + 1));
     if (random(100) < 50) glance = 0;
-    setTarget(glance);
+    setTargetEased(glance, static_cast<uint32_t>(random(450, 850)));
     nextGlanceMs_ = nowMs + random(6000, 16000);
+  }
+
+  if (easing_) {
+    uint32_t elapsed = (nowMs >= easeStartMs_) ? (nowMs - easeStartMs_) : 0;
+    float u = static_cast<float>(elapsed) / static_cast<float>(easeDurationMs_);
+    if (u >= 1.0f) {
+      currentDeg_ = targetDeg_;
+      velocity_ = 0;
+      easing_ = false;
+    } else {
+      // Cubic Hermite ease-in/ease-out (smoothstep: 3u^2 - 2u^3), zero velocity at endpoints.
+      float s = u * u * (3.0f - 2.0f * u);
+      float nextDeg = easeStartDeg_ + (targetDeg_ - easeStartDeg_) * s;
+      velocity_ = (nextDeg - currentDeg_) / dt;
+      currentDeg_ = nextDeg;
+    }
+    attachIfNeeded();
+    writeAngle(currentDeg_);
+    settledSinceMs_ = 0;
+    return;
   }
 
   float diff = targetDeg_ - currentDeg_;

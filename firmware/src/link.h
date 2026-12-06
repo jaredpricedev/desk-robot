@@ -31,6 +31,9 @@ class Link {
   void onFace(SettingsHandler h) { onFace_ = std::move(h); }
   // The brain's `drawing` message (a picture for the screen), passed on as the raw JSON.
   void onDrawing(SettingsHandler h) { onDrawing_ = std::move(h); }
+  // Phase 1 hub envelopes: immediate `reflex` and timed `choreography`, passed on as raw JSON.
+  void onReflex(SettingsHandler h) { onReflex_ = std::move(h); }
+  void onChoreography(SettingsHandler h) { onChoreography_ = std::move(h); }
   // Adds fields to the hello sent on every (re)connect.
   void onHello(std::function<void(JsonDocument&)> h) { onHello_ = std::move(h); }
 
@@ -42,6 +45,8 @@ class Link {
   // Robot → server. Text is sent as-is (should be JSON).
   void sendJson(const String& json);
   void sendState(float panDeg, const char* emotion);
+  void sendBargeIn(const char* reason = "barge_in");
+  void sendWakeDetected(float rms, float snr);
   // Binary frame: one type byte (0x01 = mic audio, 0x02 = stream JPEG, 0x03 = snapshot JPEG) + payload.
   void sendBinary(uint8_t type, const uint8_t* data, size_t len);
 
@@ -56,6 +61,8 @@ class Link {
   SettingsHandler onSettings_;
   SettingsHandler onFace_;
   SettingsHandler onDrawing_;
+  SettingsHandler onReflex_;
+  SettingsHandler onChoreography_;
   std::function<void(JsonDocument&)> onHello_;
   const char* ssid_ = nullptr;
   const char* pass_ = nullptr;

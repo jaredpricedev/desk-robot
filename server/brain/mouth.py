@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import wave
@@ -530,27 +531,57 @@ def _save_clip(pcm: bytes, text: str) -> None:
         pass
 
 
-def play(pcm: bytes) -> None:
-    """Play PCM on this computer's default output. Blocks until done.
+def play(pcm: bytes, cancel: threading.Event | None = None) -> None:
+    """Play PCM on this computer's default output. Blocks until done or `cancel` is set.
 
     On macOS this uses the system player rather than sounddevice: opening an
     output stream while the mic stream is running trips CoreAudio ("cannot
     do in current context") and can hang, and afplay is a separate process
     so it can't. Elsewhere sounddevice plays it directly (untested here)."""
-    if not pcm:
+    if not pcm or (cancel is not None and cancel.is_set()):
         return
     if sys.platform != "darwin":
         import sounddevice as sd
-        sd.play(np.frombuffer(pcm, dtype=np.int16), SAMPLE_RATE, blocking=True)
+        sd.play(np.frombuffer(pcm, dtype=np.int16), SAMPLE_RATE, blocking=False)
+        try:
+            dur = len(pcm) / (SAMPLE_RATE * 2)
+            end = time.monotonic() + dur
+            while time.monotonic() < end:
+                if cancel is not None and cancel.is_set():
+                    sd.stop()
+                    return
+                time.sleep(0.02)
+        finally:
+            if cancel is not None and cancel.is_set():
+                sd.stop()
         return
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         path = f.name
+    proc = None
     try:
         with wave.open(path, "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(SAMPLE_RATE)
             w.writeframes(pcm)
-        subprocess.run(["afplay", path], check=False, timeout=60)
+        proc = subprocess.Popen(["afplay", path])
+        deadline = time.monotonic() + 60.0
+        while proc.poll() is None:
+            if cancel is not None and cancel.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return
+            if time.monotonic() >= deadline:
+                proc.kill()
+                return
+            time.sleep(0.02)
     finally:
-        os.unlink(path)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass

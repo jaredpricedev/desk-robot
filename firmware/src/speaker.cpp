@@ -63,12 +63,25 @@ void Speaker::beginSpeech(size_t expectedBytes) {
   portENTER_CRITICAL(&lock_);
   head_ = tail_ = 0;
   ended_ = false;
+  aborted_ = false;
   expectedBytes_ = expectedBytes;
   underruns_ = 0;
   prebuffered_ = 0;
   speechStartMs_ = millis();
   speaking_ = true;
   portEXIT_CRITICAL(&lock_);
+}
+
+void Speaker::abort() {
+  portENTER_CRITICAL(&lock_);
+  head_ = tail_ = 0;
+  ended_ = false;
+  aborted_ = true;
+  speaking_ = false;
+  level_ = 0.0f;
+  portEXIT_CRITICAL(&lock_);
+  i2s_zero_dma_buffer(I2S_PORT);
+  i2s_stop(I2S_PORT);
 }
 
 void Speaker::feed(const uint8_t* pcm, size_t len) {
@@ -110,6 +123,11 @@ void Speaker::task() {
 
   for (;;) {
     if (!speaking_) {
+      if (aborted_) {
+        aborted_ = false;
+        i2s_zero_dma_buffer(I2S_PORT);
+        i2s_stop(I2S_PORT);
+      }
       started = false;
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
@@ -162,6 +180,7 @@ void Speaker::task() {
       sumSq += f * f;
     }
     if (n > 0) level_ = 0.6f * level_ + 0.4f * sqrtf(sumSq / n);
+    if (!speaking_ || aborted_) continue;
     size_t written = 0;
     i2s_write(I2S_PORT, stereo, n * 2 * sizeof(int16_t), &written, portMAX_DELAY);
   }
