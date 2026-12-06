@@ -290,9 +290,7 @@ class HubRegistry:
             "active_room": self.active_room,
             "previous_room": self.previous_room,
             "rooms": self.rooms(),
-            "timers": [],
-            "tasks": [],
-        }
+        }   # timers and tasks only when the caller has them: an empty list here would wipe the screens' lists
         if extra:
             payload.update(extra)
         env = make_envelope("state_sync", self.active_room or self.default_room, payload)

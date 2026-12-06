@@ -7,7 +7,10 @@
   "use strict";
 
   const params = new URLSearchParams(window.location.search);
-  const mode = (params.get("mode") || "dashboard").toLowerCase() === "mirror" ? "mirror" : "dashboard";
+  // /mirror?room=hallway (served by the brain on its robot port) or /?mode=mirror
+  const wantMirror = (params.get("mode") || "").toLowerCase() === "mirror"
+    || (!params.get("mode") && window.location.pathname.replace(/\/+$/, "") === "/mirror");
+  const mode = wantMirror ? "mirror" : "dashboard";
   const roomId = (params.get("room") || localStorage.getItem("companion_room") || "office").trim();
   const wsPort = params.get("ws_port") || "8765";
   const wsUrl = params.get("ws") || `ws://${window.location.hostname || "127.0.0.1"}:${wsPort}`;

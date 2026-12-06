@@ -46,6 +46,8 @@ import secrets
 import sys
 import threading
 import time
+import urllib.parse
+from pathlib import Path
 
 import websockets
 
@@ -75,7 +77,7 @@ from .fast_path import FastPathRouter
 from .stage_directions import emit_timed_choreography, parse_stage_directions
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
-from .eyes import Eyes, rotate_jpeg
+from .eyes import Eyes, resolve_web_asset, rotate_jpeg
 from .perception import Perception
 from .tracker import Tracker
 
@@ -343,6 +345,35 @@ async def _init_desk_robot(client) -> None:
     await client.send_json(faces.robot_message(pack))
     await client.send_json({"type": "volume", "level": speaker_volume})
     await client.send_json({"type": "asleep", "on": time.time() >= awake_until})
+
+
+WEB_DIR = (Path(__file__).resolve().parents[2] / "web").resolve()
+WEB_PAGES = ("/", "/mirror", "/dashboard", "/web", "/web/")
+
+
+def serve_web_client(connection: websockets.ServerConnection, request) -> object | None:
+    """A plain page load on the robot's port gets the web client (web/: the mirror and the dashboard), so a screen
+    anywhere on the WiFi needs only this address: http://<this computer>:8765/mirror?room=hallway. The files are
+    static and hold no secrets; the page still needs ROBOT_TOKEN to connect. WebSocket upgrades pass through."""
+    if "websocket" in request.headers.get("Upgrade", "").lower():
+        return None
+    path = urllib.parse.urlsplit(request.path).path
+    if path in WEB_PAGES:
+        name = "index.html"
+    elif path.startswith("/web/"):
+        name = path[len("/web/"):]
+    else:
+        return connection.respond(404, "Not found\n")
+    found = resolve_web_asset(WEB_DIR, name)
+    if found is None:
+        return connection.respond(404, "Not found\n")
+    target, ctype = found
+    body = target.read_bytes()
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+    return Response(200, "OK", Headers([
+        ("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-cache"),
+        ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY")]), body)
 
 
 async def handle_robot(websocket: websockets.ServerConnection) -> None:
@@ -2860,7 +2891,8 @@ async def main() -> None:
     print("type `ask <question>` to talk to the brain right now\n")
     # Multi-client hub: authentication is strictly enforced via ROBOT_TOKEN on the first message
     # (`hello` or `register`), allowing ESP32 robots, mock WS clients, and LAN web clients to connect.
-    async with websockets.serve(handle_robot, "0.0.0.0", config.PORT, max_size=1024 * 1024):  # snapshots ~40-300 KB
+    async with websockets.serve(handle_robot, "0.0.0.0", config.PORT, max_size=1024 * 1024,
+                                process_request=serve_web_client):  # snapshots ~40-300 KB
         voice_task = asyncio.create_task(voice_loop())
         doze_task = asyncio.create_task(doze_loop())
         head_task = asyncio.create_task(head_loop())
