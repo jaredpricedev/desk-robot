@@ -137,5 +137,110 @@ class PageTests(unittest.TestCase):
         self.assertIsNone(self.get("/", upgrade=True))
 
 
+class FakeSegmenter:
+    """Every third block ends a turn: the three blocks, joined."""
+
+    speaking = False
+    last_decision = "fake"
+
+    def __init__(self) -> None:
+        self.blocks: list = []
+        self.started_at = self.ended_at = 0.0
+
+    def push(self, block):
+        self.blocks.append(block)
+        if len(self.blocks) < 3:
+            return None
+        import numpy as np
+        out, self.blocks = np.concatenate(self.blocks), []
+        self.started_at, self.ended_at = 1.0, 2.0
+        return out
+
+
+class ScreenEarsTests(unittest.TestCase):
+    def test_frames_become_a_question(self):
+        import queue
+        import threading
+
+        from brain.screen_ears import ScreenEars
+
+        got: queue.Queue = queue.Queue()
+        lengths: list[int] = []
+        transcriber = SimpleNamespace(transcribe=lambda audio: lengths.append(len(audio)) or "what time is it")
+        muted = threading.Event()
+        ears = ScreenEars("magic_mirror[hallway]", transcriber, muted, lambda *a: got.put(a),
+                          segmenter=FakeSegmenter())
+        try:
+            frame = (b"\x10\x00" * 1600)                 # 100 ms of a quiet tone
+            muted.set()
+            ears.push_audio(frame)                        # he's talking: not heard
+            muted.clear()
+            for _ in range(3):
+                ears.push_audio(frame)
+            self.assertEqual(got.get(timeout=5), ("what time is it", 1.0, 2.0))
+            self.assertEqual(lengths, [4800])             # the muted frame never got in
+        finally:
+            ears.stop()
+
+
+class RoutingTests(unittest.TestCase):
+    """What a screen hears goes into the same conversation, answered where it was asked."""
+
+    def setUp(self) -> None:
+        main._last_heard_line = ("", None, 0.0)
+
+    def test_the_robot_and_the_mirror_hearing_the_same_words_is_one_question(self):
+        hall = ("hallway", "magic_mirror")
+        self.assertFalse(main._echo_of_last("Hey Rocky, what's the weather?", None, 100.0))
+        self.assertTrue(main._echo_of_last("hey rocky what's the weather", hall, 101.0))
+        self.assertFalse(main._echo_of_last("Hey Rocky, what's the weather?", hall, 110.0))   # asked again
+        self.assertFalse(main._echo_of_last("Hey Rocky, what's the weather?", hall, 111.0))   # same mic: say it twice
+
+    def test_the_turn_carries_where_it_was_asked(self):
+        seen: list = []
+
+        async def fake_handle(item):
+            seen.append((item, main._turn_source))
+            if len(seen) == 2:
+                raise asyncio.CancelledError
+
+        async def run():
+            main.heard = asyncio.Queue()
+            main.heard.put_nowait(("open the blinds", 1.0, 2.0, 3.0, ("hallway", "magic_mirror")))
+            main.heard.put_nowait(("and the lights", 4.0, 5.0, 6.0))
+            try:
+                await main.voice_loop()
+            except asyncio.CancelledError:
+                pass
+
+        saved = (main.heard, main._handle_heard)
+        try:
+            main._handle_heard = fake_handle
+            asyncio.run(run())
+        finally:
+            main.heard, main._handle_heard = saved
+        self.assertEqual(seen[0], (("open the blinds", 1.0, 2.0, 3.0), ("hallway", "magic_mirror")))
+        self.assertEqual(seen[1], (("and the lights", 4.0, 5.0, 6.0), None))
+        self.assertIsNone(main._turn_source)
+
+    def test_you_are_where_you_spoke(self):
+        reg = main.hub_registry
+        robot = FakeClient("office", "desk_robot", ("speaker", "mic"))
+        saved = (reg.active_room, reg.active_robot, main._turn_source, main.memory_store)
+        try:
+            from memory.store import MemoryStore
+            main.memory_store = MemoryStore(":memory:")
+            reg.active_robot = lambda: robot
+            reg.active_room = "office"
+            main._turn_source = ("hallway", "magic_mirror")
+            main._human_spoke()
+            self.assertEqual(reg.active_room, "hallway")
+            main._turn_source = None                      # then to the robot
+            main._human_spoke()
+            self.assertEqual(reg.active_room, "office")
+        finally:
+            reg.active_room, reg.active_robot, main._turn_source, main.memory_store = saved
+
+
 if __name__ == "__main__":
     unittest.main()

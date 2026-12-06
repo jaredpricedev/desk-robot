@@ -77,6 +77,7 @@ from .fast_path import FastPathRouter
 from .stage_directions import emit_timed_choreography, parse_stage_directions
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
+from .screen_ears import ScreenEars
 from .eyes import Eyes, resolve_web_asset, rotate_jpeg
 from .perception import Perception
 from .tracker import Tracker
@@ -140,7 +141,9 @@ _bad_token = asyncio.Lock()        # wrong tokens wait out their second one at a
 brain: RobotBrain | None = None  # created in main() once the event loop exists
 ears: Ears | None = None
 # (text, when speech began, when it ended, when the transcript was ready)
-heard: asyncio.Queue[tuple[str, float, float, float]] = asyncio.Queue()
+heard: asyncio.Queue[tuple] = asyncio.Queue()   # (text, started_at, ended_at, heard_at[, (room, device)])
+# A mirror's (or dashboard's) own ears, by connection; "loading" while its models load.
+screen_ears: dict = {}
 speech_started = asyncio.Event()  # the human began a new turn (set by the ears)
 awake_until = 0.0  # while time.time() < this, he's awake: no wake word needed
 robot_speak_done = asyncio.Event()  # robot finished playing the last reply
@@ -457,7 +460,11 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
                 kind = message[:1]
                 active_room = hub_registry.active_room
                 if kind == b"\x01" and ears is not None and len(message) % 2 == 1:
-                    if active_room is None or client.room_id == active_room:
+                    sender = hub_registry.get_by_ws(websocket) or client
+                    if sender.device_type != "desk_robot":
+                        _screen_hears(websocket, sender, message[1:])   # a mirror's or dashboard's mic
+                    elif robot_socket is websocket or active_room is None or sender.room_id == active_room:
+                        # The live robot always: a question asked at the mirror mustn't leave it deaf.
                         ears.push_audio(message[1:])  # 1 type byte + whole 16-bit samples
                 elif kind == b"\x02":
                     if robot_socket is websocket or client.room_id == active_room:
@@ -663,6 +670,9 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
         pass
     finally:
         removed = hub_registry.unregister(websocket)
+        gone_ears = screen_ears.pop(websocket, None)
+        if isinstance(gone_ears, ScreenEars):
+            gone_ears.stop()
         was_active_robot = robot_socket is websocket
         _sync_active_robot()
         if removed is not None:
@@ -1372,6 +1382,10 @@ def _human_spoke() -> None:
     hello. The note waits for a reply from the model: a quick "lights on" first thing doesn't use it up."""
     global _hello_due, _last_human_at, _sent_to_sleep
     _sent_to_sleep = False
+    if _turn_source is not None:   # you're where you asked: timers and unprompted lines follow you there
+        hub_registry.set_active_room(_turn_source[0])
+    elif (robot := hub_registry.active_robot()) is not None:
+        hub_registry.set_active_room(robot.room_id)
     if _hello_due is not None and time.time() - _last_human_at > 4 * 3600:
         _hello_due = None   # an old one: the moment has passed
     _last_human_at = time.time()
@@ -2697,6 +2711,46 @@ async def mic_meter() -> None:
         print("other inputs:", ", ".join(f"[{i}] {d['name']}" for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0))
 
 
+def _screen_hears(websocket, client, pcm: bytes) -> None:
+    """A frame from a screen's microphone (the mirror's page): to that screen's own ears, made on its first frame.
+    Until the main ears are up there's no speech model to share, so those frames are dropped."""
+    got = screen_ears.get(websocket)
+    if isinstance(got, ScreenEars):
+        got.push_audio(pcm)
+        return
+    if got is not None or ears is None:
+        return   # still loading, or it failed once (said so): drop the frame
+    screen_ears[websocket] = "loading"
+    loop = asyncio.get_running_loop()
+    name = f"{client.device_type}[{client.room_id}]"
+
+    def heard_there(text: str, t0: float, t1: float) -> None:   # on the event loop
+        now = hub_registry.get_by_ws(websocket)   # its room as it is now (a page can move rooms)
+        if now is not None:
+            heard.put_nowait((text, t0, t1, time.time(), (now.room_id, now.device_type)))
+
+    def make() -> ScreenEars:
+        return ScreenEars(name, ears.transcriber, ears.muted,
+                          on_utterance=lambda text, t0, t1: loop.call_soon_threadsafe(heard_there, text, t0, t1),
+                          on_speech_start=lambda: loop.call_soon_threadsafe(speech_began))
+
+    def ready(fut: asyncio.Future) -> None:
+        try:
+            new = fut.result()
+        except Exception as e:
+            print(f"(couldn't listen through the {name}: {e})")
+            if websocket in screen_ears:
+                screen_ears[websocket] = "failed"
+            return
+        if screen_ears.get(websocket) == "loading":
+            screen_ears[websocket] = new
+            print(f"listening through the {name} too")
+        else:
+            new.stop()   # it went away while loading
+
+    loop.run_in_executor(None, make).add_done_callback(ready)
+
+
 async def start_listening() -> None:
     global ears
     loop = asyncio.get_running_loop()
@@ -2789,14 +2843,34 @@ async def voice_loop() -> None:
     """Turns what the ears hear into conversations. A bug in one turn must
     not kill the loop (then nothing you say would get through), so each turn
     is guarded."""
+    global _turn_source
     while True:
         item = await heard.get()
+        source = item[4] if len(item) > 4 else None
+        if _echo_of_last(item[0], source, item[3]):
+            print(f"(heard that in two rooms; once is enough: {item[0]})")
+            continue
+        _turn_source = source   # where it was asked: the answer goes there
         try:
-            await _handle_heard(item)
+            await _handle_heard(item[:4])
         except Exception as e:
             import traceback
             traceback.print_exc()
             print(f"(voice loop error, ignoring that turn: {e})")
+        finally:
+            _turn_source = None
+
+
+_last_heard_line: tuple[str, tuple | None, float] = ("", None, 0.0)
+
+
+def _echo_of_last(text: str, source: tuple | None, at: float) -> bool:
+    """The same words from a different mic within a few seconds: the robot and a mirror both heard you."""
+    global _last_heard_line
+    said = normalize(text)
+    last, last_source, last_at = _last_heard_line
+    _last_heard_line = (said, source, at)
+    return bool(said) and said == last and source != last_source and at - last_at < 3.0
 
 
 async def _handle_heard(item: tuple[str, float, float, float]) -> None:

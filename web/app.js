@@ -72,6 +72,7 @@
     rate: 16000,
     playing: false,
     ending: false,
+    quietSince: 0,
 
     context() {
       if (!this.ctx) {
@@ -129,6 +130,7 @@
       this.playing = false;
       this.ending = false;
       face.setTalking(false, 0);
+      this.quietSince = performance.now();
       sendEnvelope("speak_done", {});
     },
 
@@ -142,6 +144,91 @@
       face.setTalking(false, 0);
     },
   };
+
+  // ── Its ears (the mirror, or a dashboard with ?mic=1): the microphone, sent to the brain like the robot's ──
+  // 100 ms frames of 16 kHz 16-bit mono after one 0x01 byte. Nothing goes out while this screen is talking (nor
+  // for a moment after, while the room rings); the brain mutes every mic while he talks anywhere, too.
+  const wantMic = mode === "mirror" ? params.get("mic") !== "0" : params.get("mic") === "1";
+  const MIC_WORKLET = `
+    class RockyMic extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.step = sampleRate / 16000;   // the context's own rate, averaged down to 16 kHz
+        this.pos = 0; this.acc = 0; this.n = 0;
+        this.out = new Int16Array(1600); this.len = 0;
+      }
+      process(inputs) {
+        const ch = inputs[0] && inputs[0][0];
+        if (!ch) return true;
+        for (let i = 0; i < ch.length; i++) {
+          this.acc += ch[i]; this.n++; this.pos += 1;
+          if (this.pos < this.step) continue;
+          this.pos -= this.step;
+          const v = Math.max(-1, Math.min(1, this.acc / this.n));
+          this.acc = 0; this.n = 0;
+          this.out[this.len++] = Math.round(v * 32767);
+          if (this.len === this.out.length) { this.port.postMessage(this.out.buffer.slice(0)); this.len = 0; }
+        }
+        return true;
+      }
+    }
+    registerProcessor("rocky-mic", RockyMic);`;
+
+  const mic = {
+    ctx: null,
+    state: "off",   // off · asking · on · denied · unavailable
+    sent: 0,
+
+    async start() {
+      if (this.state !== "off") return;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.AudioWorkletNode) {
+        // Browsers only allow a microphone on https or localhost: a kiosk is started to trust the brain (README).
+        this.state = "unavailable";
+        console.warn("No microphone here: this page needs https, localhost, or the kiosk flag from the README.");
+        renderMic();
+        return;
+      }
+      this.state = "asking";
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        });
+        const AC = window.AudioContext || window.webkitAudioContext;
+        this.ctx = new AC();
+        const url = URL.createObjectURL(new Blob([MIC_WORKLET], { type: "application/javascript" }));
+        await this.ctx.audioWorklet.addModule(url);
+        URL.revokeObjectURL(url);
+        const node = new AudioWorkletNode(this.ctx, "rocky-mic");
+        const silent = this.ctx.createGain();
+        silent.gain.value = 0;   // the graph has to reach the speakers to run; nothing is heard
+        this.ctx.createMediaStreamSource(stream).connect(node);
+        node.connect(silent).connect(this.ctx.destination);
+        node.port.onmessage = (ev) => this.send(ev.data);
+        if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+        this.state = "on";
+      } catch (err) {
+        this.state = "denied";
+        console.warn("Microphone refused:", err);
+      }
+      renderMic();
+    },
+
+    send(pcm) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (voice.playing || performance.now() - voice.quietSince < 400) return;
+      const frame = new Uint8Array(pcm.byteLength + 1);
+      frame[0] = 0x01;
+      frame.set(new Uint8Array(pcm), 1);
+      ws.send(frame);
+      this.sent++;
+    },
+  };
+
+  function renderMic() {
+    document.body.dataset.mic = mic.state;
+    const label = document.getElementById("ws-status");
+    if (label) label.title = `microphone: ${mic.state}`;
+  }
 
   // His eyes move with his voice: the loudness of what's playing, the way the robot's face does.
   const levelBuf = new Float32Array(512);
@@ -177,6 +264,7 @@
   document.addEventListener("pointerdown", () => {
     const c = voice.context();
     if (c) c.resume().then(soundPrompt).catch(() => {});
+    if (mic.ctx && mic.ctx.state === "suspended") mic.ctx.resume().catch(() => {});
   });
 
   function envelope(type, payload) {
@@ -229,11 +317,13 @@
       // The mirror talks; a dashboard only with ?speaker=1 (otherwise the robot answers for it).
       const caps = mode === "mirror" ? ["display", "speaker"] : ["display", "touch", "mic"];
       if (mode !== "mirror" && params.get("speaker") === "1") caps.push("speaker");
+      if (wantMic && !caps.includes("mic")) caps.push("mic");
       sendEnvelope("register", {
         token,
         device_type: deviceType,
         capabilities: caps,
       });
+      if (wantMic) mic.start();
     });
 
     ws.binaryType = "arraybuffer";
@@ -637,7 +727,7 @@
     }
   }
 
-  window.companion = { face, voice, state };   // for the browser console
+  window.companion = { face, voice, mic, state };   // for the browser console
 
   bindDashboardControls();
   renderState();

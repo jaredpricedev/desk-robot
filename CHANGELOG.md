@@ -45,6 +45,15 @@ Software and firmware 0.5.0:
   things went, and mentions when rain moves in. He's quiet at night, in
   focus sessions and mid-conversation, and says at most one line every 20
   minutes.
+- The magic mirror: open `http://<brain>:8765/mirror?room=hallway&token=…` on
+  any screen in the house. It shows the weather, today's calendar, timers,
+  lists and reminders, hears "hey Rocky" through its own microphone and
+  answers from its own speaker. Timers set there ring there, and he speaks
+  up wherever you last talked to him. A question both the robot and the
+  mirror heard is answered once.
+- Fixed: after a question at the mirror or dashboard, the robot stopped
+  hearing you until it reconnected.
+- Fixed: lists on the screens emptied each time a device connected.
 - Fixed: timers set by the model in conversation never rang.
 - His faces are just eyes now: no mouth in any built-in pack. They stretch a little with his
   voice instead.

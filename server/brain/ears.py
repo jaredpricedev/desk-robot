@@ -33,6 +33,7 @@ SAMPLE_RATE = 16_000
 BLOCK_SECONDS = 0.03  # 30 ms per mic block
 BLOCK_SAMPLES = int(SAMPLE_RATE * BLOCK_SECONDS)
 CHUNK_SECONDS = VAD_CHUNK / SAMPLE_RATE  # 32 ms: the VAD's step
+TRANSCRIBE_LOCK = threading.Lock()   # one speech-to-text model, shared with the screens' ears (screen_ears.py)
 
 
 class HighPass:
@@ -442,7 +443,8 @@ class Ears:
             t0 = time.time()
             self.transcribing = True
             try:
-                text = self.transcriber.transcribe(utterance)
+                with TRANSCRIBE_LOCK:
+                    text = self.transcriber.transcribe(utterance)
             finally:
                 self.transcribing = False
             print(f"  (turn: {segmenter.last_decision}; transcribed in {time.time() - t0:.2f}s)")

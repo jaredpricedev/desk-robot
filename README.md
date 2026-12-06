@@ -662,6 +662,37 @@ and "lights off" means that room's lights. Timers, lists, alarms and lights
 are answered in his own words, a few ways each, with no model call. When
 something fails, he says so plainly.
 
+### The mirror
+
+Any screen in the house can be a magic mirror: a monitor behind two-way
+glass, an old tablet, a TV. The brain serves the page on the robot's port, so
+open this on it (your computer's address and `ROBOT_TOKEN` from
+`server/.env`):
+
+    http://192.168.1.20:8765/mirror?room=hallway&token=YOUR_ROBOT_TOKEN
+
+It shows his face, the time, the weather, today's calendar, timers, your
+lists and reminders due soon. Say "hey Rocky" to it and it answers out loud,
+from its own speaker, with its eyes moving as he talks. Timers you set there
+ring there, and his unprompted lines play wherever you last talked to him.
+If the robot and the mirror both hear the same question, he answers it once.
+
+Browsers only give a page the microphone over https, so start the mirror's
+browser to trust the brain's address, and to play sound without a tap. On a
+Raspberry Pi:
+
+```bash
+chromium-browser --kiosk --autoplay-policy=no-user-gesture-required --unsafely-treat-insecure-origin-as-secure=http://192.168.1.20:8765 "http://192.168.1.20:8765/mirror?room=hallway&token=YOUR_ROBOT_TOKEN"
+```
+
+Allow the microphone the first time it asks. (`--use-fake-ui-for-media-stream`
+says yes for you, to every site, so add it only to a browser that opens
+nothing else.) The page remembers the token, so later you can leave it out
+of the address. Name each room as you like; the robot's room is "office"
+unless you set `DEFAULT_ROOM_ID` in `server/.env`. Add `&mic=0` for a mirror that only shows and
+talks. A dashboard (`/dashboard?room=kitchen`) can talk with `&speaker=1` and
+hear with `&mic=1`.
+
 ### What he remembers
 
 When a conversation winds down, he writes it up in his journal: one short
@@ -962,8 +993,9 @@ cd server && python -m unittest tests/test_*.py
   your LAN, but the first message must carry `ROBOT_TOKEN`; wrong ones cost
   a second each, one at a time, and a token shorter than 16 characters (or
   the example's `change-me`) is refused, so pick your own random string.
-  Web pages can't connect at all (the robot's connection has an origin no
-  browser can send). One robot at a time: a reconnect replaces the old
+  The mirror page connects the same way, so it needs the token too, and it
+  keeps it in that browser's storage: don't set a mirror up on a browser you
+  share. One robot at a time: a reconnect replaces the old
   connection only from the same address or once the old one has gone
   quiet. The token travels unencrypted on your WiFi, so treat a guest
   network as untrusted.
