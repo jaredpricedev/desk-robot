@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import json
 import os
 import time
@@ -138,7 +140,7 @@ class PresenceManager:
             return []
         results: list[dict[str, Any]] = []
         for entity_id, room_id in self.sensor_map.items():
-            res = ha_client.get_state(entity_id)
+            res = await asyncio.to_thread(ha_client.get_state, entity_id)   # off the event loop
             if not res.get("ok"):
                 continue
             state_obj = res.get("state") or {}

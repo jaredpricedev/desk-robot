@@ -568,15 +568,17 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
 
             if ev_type == "ha_action":
                 domain = str(ev_payload.get("domain") or "light").lower()
-                if domain == "light":
-                    ha_client.control_light(
+                if domain == "light":   # (on a worker thread: Home Assistant can take seconds)
+                    await asyncio.to_thread(
+                        ha_client.control_light,
                         str(ev_payload.get("target") or msg_room),
                         bool(ev_payload.get("on", True)),
                         brightness_pct=ev_payload.get("brightness_pct"),
                         default_area=msg_room,
                     )
                 elif domain == "climate":
-                    ha_client.set_climate(
+                    await asyncio.to_thread(
+                        ha_client.set_climate,
                         str(ev_payload.get("target") or ""),
                         temperature=ev_payload.get("temperature"),
                         hvac_mode=ev_payload.get("hvac_mode"),
@@ -1564,39 +1566,47 @@ async def _answer_text_command(cmd_text: str, room_id: str) -> None:
     _human_spoke()
     for event in events_in_words(cmd_text):
         feel(event)
-    gm = guest_modes.detect_command(cmd_text)
-    if gm is not None:
-        action, mode = gm
-        if action == "stop":
-            ended = guest_modes.stop()
-            reply = f"Wrapped up {ended.replace('_', ' ')} mode." if ended else "No party mode is running."
-            eyes.last_said = reply
-            await _broadcast_hub_state()
-            await say(reply)
-            return
-        info = guest_modes.activate(mode, room_id=room_id)
-        eyes.last_said = info["intro"]
-        await send_to_robot({"type": "emotion", "name": "excited"})
-        await _broadcast_hub_state()
-        await say(info["intro"])
-        awake_until = time.time() + config.AWAKE_SECONDS
-        return
-    fp = fast_path_router.try_handle(cmd_text, room_id=room_id)
-    if fp is not None:
-        fp.reply = _in_his_words(fp, cmd_text)
-        print(f"{config.ROBOT_NAME} [web/fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
-        eyes.last_said = fp.reply
-        feel("emotion:" + fp.emotion)
-        await send_to_robot({"type": "emotion", "name": fp.emotion})
-        await _play_fast_path_trick(fp)
-        await _broadcast_hub_state()
-        await say(fp.reply)
-        awake_until = time.time() + config.AWAKE_SECONDS
+    if await _quick_answer(cmd_text, room_id, via="web/"):
         return
     if guest_modes.active_mode:
         guest_modes.record_turn()
     await converse(cmd_text, interruptible=False)
     await _broadcast_hub_state()
+
+
+async def _quick_answer(question: str, room_id: str, via: str = "") -> bool:
+    """Party modes ("start DJ mode") and the fast path (lights, timers, lists...): answered without the model.
+    The fast path runs on a worker thread: Home Assistant or the weather service taking seconds to answer must not
+    freeze his face, his ears and every screen meanwhile. Returns whether it answered."""
+    global awake_until
+    gm = guest_modes.detect_command(question)
+    if gm is not None:
+        action, mode = gm
+        if action == "stop":
+            ended = guest_modes.stop()
+            reply = f"Wrapped up {ended.replace('_', ' ')} mode." if ended else "No party mode is running."
+        else:
+            reply = guest_modes.activate(mode, room_id=room_id)["intro"]
+            await send_to_robot({"type": "emotion", "name": "excited"})
+        print(f"{config.ROBOT_NAME} [{via}party mode]: {reply}")
+        eyes.last_said = reply
+        await _broadcast_hub_state()
+        await say(reply)
+        awake_until = time.time() + config.AWAKE_SECONDS
+        return True
+    fp = await asyncio.to_thread(fast_path_router.try_handle, question, room_id=room_id)
+    if fp is None:
+        return False
+    fp.reply = _in_his_words(fp, question)
+    print(f"{config.ROBOT_NAME} [{via}fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
+    eyes.last_said = fp.reply
+    feel("emotion:" + fp.emotion)
+    await send_to_robot({"type": "emotion", "name": fp.emotion})
+    await _play_fast_path_trick(fp)
+    await _broadcast_hub_state()
+    await say(fp.reply)
+    awake_until = time.time() + config.AWAKE_SECONDS
+    return True
 
 
 async def presence_loop() -> None:
@@ -2958,16 +2968,7 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         return
     # Phase 2 Fast Path: intercept deterministic smart-home, timer, and quick list commands (<300ms, no LLM call).
     active_room = hub_registry.active_room or config.DEFAULT_ROOM_ID
-    fp = fast_path_router.try_handle(question, room_id=active_room)
-    if fp is not None:
-        fp.reply = _in_his_words(fp, question)
-        print(f"{config.ROBOT_NAME} [fast-path/{fp.intent}, {fp.elapsed_ms:.1f}ms]: {fp.reply}")
-        feel("emotion:" + fp.emotion)
-        await send_to_robot({"type": "emotion", "name": fp.emotion})
-        await _play_fast_path_trick(fp)
-        await _broadcast_hub_state()
-        await say(fp.reply)
-        awake_until = time.time() + config.AWAKE_SECONDS
+    if await _quick_answer(question, active_room):
         return
     finished = await converse(question, ended_at, heard_at)
     while not finished:
